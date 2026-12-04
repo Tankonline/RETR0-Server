@@ -5,6 +5,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Control panel: Devices → APK patcher.** Build the RETR0 client from your own RR3 14.0.1 APK: Check tools,
+  Build, and "Build and use for devices" (copies the result into `client\apk`, keeping the old APKs in
+  `client\apk\before_<time>`). Runs `server/tools/apk_patcher/retr0_patcher.py`, which uses the store-grant patch
+  and RETR0 link sources now shipped in `server/tools/store_grant_patch/` and `server/tools/retr0_link/`. No APK
+  is published.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

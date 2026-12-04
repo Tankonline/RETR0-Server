@@ -1282,6 +1282,7 @@ namespace Retr0
             rail.Group("Devices");
             AddPage("em", "Emulator & client", G.Phone, ClientPage());
             AddPage("ph", "Phone & tablet", G.Tablet, PhonePage());
+            AddPage("ap", "APK patcher", G.Repair, PatcherPage());
             rail.Group("Players & saves");
             AddPage("pl", "Players & leaderboards", G.People, PlayersPage());
             AddPage("rt", "Race Teams", G.Team, RaceTeamsPage());
@@ -3146,6 +3147,83 @@ namespace Retr0
         {
             foreach (var b in buttons) b.Margin = new Padding(0, Math.Max(0, sb.Height - b.Height), Ui.P(8), Ui.P(8));
             return buttons.Length > 0 ? buttons[0] : null;
+        }
+
+        // ------------------------------------------------------------------ APK patcher (2026-12-04, owner: "a panel within
+        // the retro server .exe dedicated to .apk patching"). Builds the RETR0 client from the user's own RR3 14.0.1 APK
+        // with tools\apk_patcher\retr0_patcher.py (the same script as the RETR0-Client patcher window). The APK is only read.
+        readonly TextBox txtPatchApk = SearchBox(), txtPatchOut = SearchBox();
+        readonly Toggle chkPatchLan = new Toggle("Also build the LAN client (RETR0 link)", true, Ui.P(32));
+        const string PatcherTool = @"tools\apk_patcher\retr0_patcher.py";
+
+        Page PatcherPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("APK patcher", "build the RETR0 client from your own Real Racing 3 14.0.1 APK · " + PatcherTool + " · nothing is downloaded"));
+
+            string orig = Path.Combine(root, @"client\apk\rr3_14.0.1_original.apk");
+            txtPatchApk.Text = File.Exists(orig) ? orig : "";
+            txtPatchOut.Text = Path.Combine(root, @"client\apk\built");
+
+            var card = new Card("Build", "store grants, server redirect, Time Trial, multiplayer, Race Teams and level-4 fixes; optional LAN link");
+            var f1 = card.Add(Flow());
+            f1.Controls.Add(new FieldBox("Your RR3 14.0.1 APK (only read)", txtPatchApk, Ui.P(520)));
+            Btn(f1, "Browse...", G.OpenFile, BtnKind.Normal, delegate
+            {
+                using (var d = new OpenFileDialog { Title = "Your Real Racing 3 14.0.1 APK", CheckFileExists = true, Filter = "APK (*.apk)|*.apk|All files (*.*)|*.*" })
+                    if (d.ShowDialog(this) == DialogResult.OK) txtPatchApk.Text = d.FileName;
+            });
+            var f2 = card.Add(Flow());
+            f2.Controls.Add(new FieldBox("Output folder", txtPatchOut, Ui.P(520)));
+            Btn(f2, "Browse...", G.OpenFolder, BtnKind.Normal, delegate
+            {
+                using (var d = new FolderBrowserDialog { Description = "Folder for the built RETR0 client APKs" })
+                    if (d.ShowDialog(this) == DialogResult.OK) txtPatchOut.Text = d.SelectedPath;
+            });
+            var f3 = card.Add(Flow());
+            f3.Controls.Add(chkPatchLan);
+            var f4 = card.Add(Flow());
+            Btn(f4, "Check tools", G.Check, BtnKind.Normal, delegate { PatcherRun("check", "Check APK patcher tools"); });
+            Btn(f4, "Build", G.Play, BtnKind.Primary, delegate { PatcherBuild(false); });
+            Btn(f4, "Build and use for devices...", G.Send, BtnKind.Normal, delegate { PatcherBuild(true); });
+            Btn(f4, "Open output folder", G.OpenFolder, BtnKind.Normal, delegate
+            {
+                if (Directory.Exists(txtPatchOut.Text)) Process.Start("explorer.exe", Q(txtPatchOut.Text));
+                else MessageBox.Show(this, "The output folder does not exist yet.", "APK patcher");
+            });
+            card.Add(new Hint("Check tools lists what the build needs: a JDK, the Android SDK (build-tools, a platform), the NDK and, for the LAN " +
+                              "client, apktool. Build writes rr3_14.0.1_retr0_client.apk and, with the LAN client, rr3_14.0.1_retr0_lan_client.apk, " +
+                              "each with a _signed copy for a new install. \"Use for devices\" also copies them into client\\apk (the old ones are " +
+                              "kept in client\\apk\\before_<time>), where Phone & tablet set-up and the emulator's Apply client take them from. " +
+                              "Output appears in the log below."));
+            p.AddRow(false, 12, card);
+            return p;
+        }
+
+        void PatcherRun(string args, string title)
+        {
+            string py = Path.Combine(root, @"python\Scripts\python.exe");
+            string tool = Path.Combine(root, PatcherTool);
+            if (!File.Exists(py) || !File.Exists(tool)) { Log("! not installed: " + tool); return; }
+            string apk = txtPatchApk.Text.Trim();
+            if (args == "check" && apk.Length > 0) args += " --apk " + Q(apk);
+            RunExe(py, "-u " + Q(tool) + " " + args, title);
+        }
+
+        void PatcherBuild(bool useForDevices)
+        {
+            string apk = txtPatchApk.Text.Trim(), outDir = txtPatchOut.Text.Trim();
+            if (apk.Length == 0 || !File.Exists(apk)) { MessageBox.Show(this, "Choose your Real Racing 3 14.0.1 APK first.", "APK patcher"); return; }
+            if (outDir.Length == 0) { MessageBox.Show(this, "Choose an output folder first.", "APK patcher"); return; }
+            string args = "build --apk " + Q(apk) + " --out " + Q(outDir) + (chkPatchLan.Checked ? "" : " --no-lan");
+            if (useForDevices)
+            {
+                string dest = Path.Combine(root, @"client\apk");
+                if (!Ask2("Build, then copy the new client APKs into\n" + dest + "?\n\nThe APKs there now are moved to client\\apk\\before_<time> first. " +
+                          "Devices get the new client the next time you run set-up (Phone & tablet) or Apply client (emulator).", "APK patcher")) return;
+                args += " --copy-to " + Q(dest);
+            }
+            PatcherRun(args, useForDevices ? "Build APK and use for devices" : "Build APK");
         }
 
         Page AssetsPage()
