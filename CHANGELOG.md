@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
 ### Added
 - **Control panel: Devices → APK patcher.** Build the RETR0 client from your own RR3 14.0.1 APK: Check tools,
   Build, and "Build and use for devices" (copies the result into `client\apk`, keeping the old APKs in
@@ -104,7 +106,8 @@ First public release.
   fields). Without it the client misread every non-empty reply ("Connection error"; likely the cause of the gift
   freezes).
 
-[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.2.0
