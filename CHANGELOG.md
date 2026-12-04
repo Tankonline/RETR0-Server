@@ -5,6 +5,18 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
+### Added
+- **APK patcher options** on the control panel page: a toggle per feature (Level 4 crash fix, Time Trials,
+  Online Multiplayer, Race Teams, Store always available, Unlimited Drive), Devices (both / 64-bit / 32-bit),
+  Signed copies (debug key / none), the LAN client and a fixed server address for it. Defaults build the
+  standard client, byte-identical to 0.4.1. The page now reads top to bottom: Your APK, Options, Build.
+
+### Fixed
+- **Check tools** now checks every patch source file the build reads (not only the two build scripts), so a
+  missing file is reported before a build starts instead of failing part-way through.
+
 ## [0.4.1] - 2026-12-04
 
 ### Added
@@ -106,7 +118,8 @@ First public release.
   fields). Without it the client misread every non-empty reply ("Connection error"; likely the cause of the gift
   freezes).
 
-[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.2
 [0.4.1]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.3.0

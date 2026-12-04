@@ -12,7 +12,7 @@ Steps
 
 Outputs (in --out): rr3_14.0.1_retr0_lan_client.apk (in-place swap), rr3_14.0.1_retr0_lan_client_signed.apk.
 """
-import argparse, glob, hashlib, os, shutil, subprocess, sys, zipfile
+import argparse, glob, hashlib, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -37,12 +37,51 @@ def run(cmd):
     subprocess.run([str(c) for c in cmd], check=True)
 
 
-def build_link_dex(work: Path, android_jar: Path, build_tools: Path) -> Path:
+# Fixed server address (run 57): the line in Link.find() that reads files/retr0_server.txt. With --server, a build copy
+# of the sources falls back to that address when the file is missing or empty, so the client connects to that server
+# without discovery (the file, when present, still wins). Without --server the sources are compiled unchanged.
+MANUAL_LINE = 'InetSocketAddress manual = parse(read(FILES + "retr0_server.txt"));'
+SERVER_RX = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?")
+
+
+def check_server(s: str) -> str:
+    """An IPv4 address with an optional port, as Link.parse() accepts it (it does no name lookups)."""
+    s = s.strip()
+    m = SERVER_RX.fullmatch(s)
+    if not m or any(int(o) > 255 for o in m.groups()[:4]) or (m.group(5) and not 1 <= int(m.group(5)) <= 65535):
+        raise ValueError(f"not an IPv4 address with an optional :port: {s!r}")
+    return s
+
+
+def link_sources(work: Path, server: str | None) -> list:
+    srcs = sorted(glob.glob(str(HERE / "src/com/retr0/*.java")))
+    if not server:
+        return srcs
+    out = work / "src_server"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    copies = []
+    for src in srcs:
+        text = Path(src).read_text(encoding="utf-8")
+        if Path(src).name == "Link.java":
+            assert text.count(MANUAL_LINE) == 1, "Link.find() manual-address line not found"
+            text = text.replace(MANUAL_LINE, 'String m = read(FILES + "retr0_server.txt");\n'
+                                '        InetSocketAddress manual = parse(m != null && m.trim().length() > 0 ? m : "'
+                                + check_server(server) + '");', 1)
+        dst = out / Path(src).name
+        dst.write_text(text, encoding="utf-8", newline="\n")
+        copies.append(str(dst))
+    print(f"fixed server address built in: {server}")
+    return copies
+
+
+def build_link_dex(work: Path, android_jar: Path, build_tools: Path, server: str | None = None) -> Path:
     cls = work / "classes"
     if cls.exists():
         shutil.rmtree(cls)
     cls.mkdir(parents=True)
-    srcs = sorted(glob.glob(str(HERE / "src/com/retr0/*.java")))
+    srcs = link_sources(work, server)
     run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-cp", android_jar, "-d", cls] + srcs)
     dexdir = work / "dex"
     if dexdir.exists():
@@ -108,11 +147,18 @@ def main() -> int:
     ap.add_argument("--build-tools", type=Path, default=SDK / "build-tools/36.0.0")
     ap.add_argument("--android-jar", type=Path, default=SDK / "platforms/android-35/android.jar")
     ap.add_argument("--keystore", type=Path, default=Path.home() / ".android/debug.keystore")
+    ap.add_argument("--server", help="built-in server address, IPv4[:port] (port 8780 if left out): connect to it "
+                    "without discovery; files/retr0_server.txt on the device still overrides it")
     a = ap.parse_args()
+    if a.server:
+        try:
+            a.server = check_server(a.server)
+        except ValueError as e:
+            ap.error(str(e))
     assert sha(a.apk) in ORIGINAL_SHAS, f"not the RR3 14.0.1 APK: {a.apk}"
     work = a.out / "link_work"
     work.mkdir(parents=True, exist_ok=True)
-    link = build_link_dex(work, a.android_jar, a.build_tools)
+    link = build_link_dex(work, a.android_jar, a.build_tools, a.server)
     hook = build_hook_dex(work, a.apk, a.apktool)
     unaligned = work / "unaligned.apk"
     assemble(a.base, hook, link, unaligned)

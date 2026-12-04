@@ -2,6 +2,18 @@
 
     python retr0_patcher.py check [--apk <rr3.apk>]
     python retr0_patcher.py build --apk <rr3.apk> --out <folder> [--no-lan] [--copy-to <folder>]
+                                  [--without f1,f2] [--abi both|arm64|armv7] [--server IPv4[:port]]
+                                  [--signed debug|none|own [--keystore <file> --ks-alias <alias>]]
+    python retr0_patcher.py features          (the optional features and their defaults)
+
+Options (defaults give the standard build, byte-identical to builds made before options existed):
+  --without   leave features out: level4_fix, time_trials, multiplayer, race_teams, store_available,
+              unlimited_drive (see `features`). The server redirect, store grants and player name are always applied.
+  --abi       keep both game libraries (default), only arm64 (64-bit devices) or only armv7 (32-bit devices).
+  --server    build a fixed server address into the LAN client (no discovery; files/retr0_server.txt on the device
+              still overrides it). IPv4 address with an optional port, e.g. 203.0.113.5 or 203.0.113.5:8780.
+  --signed    the _signed copies: debug key (default), none, or own (your keystore; its password is read from the
+              RETR0_KS_PASS environment variable, never from the command line).
 
 check  lists the build tools it found (JDK, Android SDK build-tools + platform, NDK, apktool, debug keystore) and,
        with --apk, whether that file is the RR3 14.0.1 APK the patches are made for.
@@ -30,12 +42,35 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BUILD_PATCH = HERE.parent / "store_grant_patch" / "build_patch.py"
 BUILD_LINK = HERE.parent / "retr0_link" / "build_link.py"
+# every source the two build scripts read (checked up front, so a missing file is reported before a build starts)
+PATCH_FILES = [BUILD_PATCH] + [BUILD_PATCH.parent / n for n in (
+    "store_grant_patch.S", "retr0_redirect.c", "cave.ld", "store_grant_patch32.S", "cave32.ld")] + [BUILD_LINK] + [
+    BUILD_LINK.parent / "src" / "com" / "retr0" / n for n in ("Redirect.java", "Link.java", "Catalog.java")]
 ORIGINAL_SHAS = {   # RR3 14.0.1; the second is the same APK as installed on a device (only the signing block differs)
     "dcfe3788004444bd69e2fb839c18a973b488e94f46f1b818b6c005afdcad1d5f",
     "eb38c10386ddbba2cb121ed3867822623f6b82df86e962e003667d4fac404e3d",
 }
 OUTPUTS = ["rr3_14.0.1_retr0_client.apk", "rr3_14.0.1_retr0_client_signed.apk",
            "rr3_14.0.1_retr0_lan_client.apk", "rr3_14.0.1_retr0_lan_client_signed.apk"]
+
+
+def features() -> list:
+    """(name, title, default) from build_patch.py, the one place the features are defined."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("retr0_build_patch", BUILD_PATCH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return list(mod.FEATURES)
+
+
+def check_server(s: str) -> str:
+    """Same rule as build_link.py: IPv4 with an optional port (the link does no name lookups)."""
+    import re
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?", s.strip())
+    if not m or any(int(o) > 255 for o in m.groups()[:4]) or (m.group(5) and not 1 <= int(m.group(5)) <= 65535):
+        raise ValueError(f"server address must be an IPv4 address with an optional :port, e.g. 203.0.113.5:8780 "
+                         f"(got {s!r})")
+    return s.strip()
 
 
 def say(msg: str) -> None:
@@ -168,13 +203,11 @@ def make_keystore(t: dict, env: dict) -> None:
          "-dname", "CN=Android Debug,O=Android,C=US"], env)
 
 
-def copy_out(out: Path, dest: Path) -> None:
+def copy_out(out: Path, dest: Path, names: list) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     keep = dest / ("before_" + time.strftime("%Y%m%d_%H%M%S"))
-    for name in OUTPUTS:
+    for name in names:
         src = out / name
-        if not src.exists():
-            continue
         old = dest / name
         if old.exists():
             keep.mkdir(exist_ok=True)
@@ -198,7 +231,45 @@ def main() -> int:
     b.add_argument("--no-lan", action="store_true", help="skip the LAN client (RETR0 link); needs no apktool")
     b.add_argument("--copy-to", type=Path, help="also copy the built APKs here (old ones kept)")
     b.add_argument("--apktool", type=Path)
+    b.add_argument("--without", default="", help="comma-separated features to leave out (see the features command)")
+    b.add_argument("--abi", choices=("both", "arm64", "armv7"), default="both",
+                   help="game libraries to keep: both (default), arm64 (64-bit devices), armv7 (32-bit devices)")
+    b.add_argument("--server", help="fixed server address for the LAN client: IPv4[:port] (default: discovery)")
+    b.add_argument("--signed", choices=("debug", "none", "own"), default="debug",
+                   help="the _signed copies: debug key (default), none, or own keystore (password in RETR0_KS_PASS)")
+    b.add_argument("--keystore", type=Path, help="with --signed own: your keystore file")
+    b.add_argument("--ks-alias", help="with --signed own: the key alias in your keystore")
+    sub.add_parser("features", help="list the optional features and their defaults")
     a = ap.parse_args()
+
+    if a.cmd == "features":
+        for name, title, default in features():
+            say(f"{name:16} {'on ' if default else 'off'}  {title}")
+        return 0
+    if a.cmd == "build":
+        known = [f[0] for f in features()]
+        off = [w.strip() for w in a.without.split(",") if w.strip()]
+        bad = [w for w in off if w not in known]
+        if bad:
+            say(f"! unknown feature(s): {', '.join(bad)}; known: {', '.join(known)}")
+            return 2
+        a.without = ",".join(off)
+        if a.server:
+            if a.no_lan:
+                say("! --server is built into the LAN client; leave out --no-lan")
+                return 2
+            try:
+                a.server = check_server(a.server)
+            except ValueError as e:
+                say(f"! {e}")
+                return 2
+        if a.signed == "own":
+            if not (a.keystore and a.keystore.is_file() and a.ks_alias):
+                say("! --signed own needs --keystore <existing file> and --ks-alias")
+                return 2
+            if not os.environ.get("RETR0_KS_PASS"):
+                say("! --signed own: set the keystore password in the RETR0_KS_PASS environment variable")
+                return 2
 
     t = find_tools(a.apktool)
     lan = a.cmd == "check" or not a.no_lan
@@ -207,9 +278,9 @@ def main() -> int:
     apk_ok = True
     if a.apk:
         apk_ok = check_apk(a.apk)
-    for s in (BUILD_PATCH, BUILD_LINK):
+    for s in PATCH_FILES:
         if not s.exists():
-            say(f"  MISS patch script                     {s}")
+            say(f"  MISS patch source                     {s}")
             missing.append(str(s))
     if a.cmd == "check":
         say("Ready to build." if not missing and apk_ok else "Not ready: install or fix the items marked MISS.")
@@ -228,26 +299,55 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     make_keystore(t, env)
     py = sys.executable
+    off = [w for w in a.without.split(",") if w]
     say("")
-    say("Step 1/2: native patches (store grants, server redirect, Time Trial, multiplayer, Race Teams, level-4 fix)")
-    run([py, "-u", BUILD_PATCH, "--apk", a.apk, "--out", a.out, "--ndk-bin", t["ndk_bin"],
-         "--build-tools", t["build_tools"], "--keystore", t["keystore"]], env)
+    say("Options: features " + ", ".join(n + (" (off)" if n in off else "") for n, _, _ in features())
+        + f"; CPUs {a.abi}; server {a.server or ('discovery' if lan else '-')}; signed copies {a.signed}")
+    started = time.time() - 2
+    say("")
+    say("Step 1/2: native patches (server redirect and store grants, plus the selected features)")
+    cmd = [py, "-u", BUILD_PATCH, "--apk", a.apk, "--out", a.out, "--ndk-bin", t["ndk_bin"],
+           "--build-tools", t["build_tools"], "--keystore", t["keystore"]]
+    if off:
+        cmd += ["--without", a.without]
+    if a.abi != "both":
+        cmd += ["--abi", a.abi]
+    run(cmd, env)
     if lan:
         say("")
-        say("Step 2/2: RETR0 link (LAN client)")
-        run([py, "-u", BUILD_LINK, "--apk", a.apk, "--base", a.out / OUTPUTS[0], "--out", a.out,
-             "--apktool", t["apktool"], "--build-tools", t["build_tools"], "--android-jar", t["android_jar"],
-             "--keystore", t["keystore"]], env)
+        say("Step 2/2: RETR0 link (LAN client)" + (f", server {a.server} built in" if a.server else ""))
+        cmd = [py, "-u", BUILD_LINK, "--apk", a.apk, "--base", a.out / OUTPUTS[0], "--out", a.out,
+               "--apktool", t["apktool"], "--build-tools", t["build_tools"], "--android-jar", t["android_jar"],
+               "--keystore", t["keystore"]]
+        if a.server:
+            cmd += ["--server", a.server]
+        run(cmd, env)
+    built = [n for n in OUTPUTS if (a.out / n).exists() and (a.out / n).stat().st_mtime >= started]
+    signed = [n for n in built if n.endswith("_signed.apk")]
+    if a.signed == "none":
+        for n in signed:
+            (a.out / n).unlink()
+            idsig = a.out / (n + ".idsig")          # apksigner's v4 signature file next to it
+            if idsig.exists():
+                idsig.unlink()
+        built = [n for n in built if n not in signed]
+        say("Signed copies removed (--signed none).")
+    elif a.signed == "own":
+        say("")
+        say(f"Signing the _signed copies with your keystore ({a.keystore.name}, alias {a.ks_alias})")
+        for n in signed:
+            run([t["build_tools"] / "apksigner.bat", "sign", "--ks", a.keystore, "--ks-key-alias", a.ks_alias,
+                 "--ks-pass", "env:RETR0_KS_PASS", "--key-pass", "env:RETR0_KS_PASS",
+                 "--out", a.out / n, a.out / n.replace("_signed.apk", ".apk")], env)
+            run([t["build_tools"] / "apksigner.bat", "verify", a.out / n], env)
     say("")
     say("Built:")
-    for name in OUTPUTS:
-        p = a.out / name
-        if p.exists():
-            say(f"  {name:42} {p.stat().st_size:>12,} bytes")
+    for name in built:
+        say(f"  {name:42} {(a.out / name).stat().st_size:>12,} bytes")
     say("The _signed APKs install on any device (new install). The others replace an installed copy in place on a "
         "rooted device (keeps the game's data), as client.ps1 / phone.ps1 do.")
     if a.copy_to:
-        copy_out(a.out, a.copy_to)
+        copy_out(a.out, a.copy_to, built)
     say("Done.")
     return 0
 

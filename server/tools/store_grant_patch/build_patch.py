@@ -170,6 +170,36 @@ HOOKS_32 = [
     (0x59E7A8, "f0b503af", "grant_entry32", "NimbleMTX::PurchaseStoreProduct (32-bit)"),
     (0xBF84F4, "f0b503af", "pack_entry32", "PackManager pack purchase (32-bit)"),
 ]
+
+# Optional features (run 57; owner: "what options can we give the user to patch their game"). Every single-instruction
+# patch above belongs to exactly one feature; the hooks (server redirect, store grants, player name / racing code) share
+# one cave and are always applied. Default: every feature on, which is the build as it was before options existed
+# (byte-identical output). (name, title, default)
+FEATURES = [
+    ("level4_fix", "Level 4 crash fix (the 'exclusive offer' that crashes once Championships unlock)", True),
+    ("time_trials", "Time Trials without a social-network login (and the Weekly Time Trial card's event view)", True),
+    ("multiplayer", "Online Multiplayer: no login or 3G block, rating shown instead of RATING PENDING", True),
+    ("race_teams", "Race Teams without a social-network login", True),
+    ("store_available", "Store always available without a Google account (64-bit only)", True),
+    ("unlimited_drive", "Unlimited Drive: Drive always full (a gameplay change; 64-bit only)", True),
+]
+FEATURE_NAMES = [f[0] for f in FEATURES]
+_F64 = {0x1528F98: "level4_fix", 0xAF8B84: "time_trials", 0xCAB1E0: "unlimited_drive",
+        0xB843D8: "store_available", 0xB843DC: "store_available",
+        **dict.fromkeys((0xC417B4, 0xDCABEC, 0xF2FAF4, 0xF37444, 0x149AE28), "time_trials"),
+        **dict.fromkeys((0xCD5C50, 0x14CA1B8, 0xA9C818), "multiplayer")}
+_F32 = {0xCEC772: "level4_fix", 0xCA49CC: "multiplayer", 0x4E3C5A: "multiplayer",
+        **dict.fromkeys((0x62651A, 0x74E5A4, 0x85D7B2, 0x86308A, 0xC816EA), "time_trials")}
+
+
+def feature_of(table: dict, addr: int, what: str) -> str:
+    f = "race_teams" if what.startswith("Race Teams:") else table.get(addr)
+    assert f in FEATURE_NAMES, f"patch 0x{addr:x} ({what}) has no feature"
+    return f
+
+
+ENABLED = set(FEATURE_NAMES)        # set by configure()
+ABI = "both"                        # both | arm64 | armv7 (which libRealRacing3.so the APK keeps)
 CFLAGS = ["--target=aarch64-linux-android", "-Os", "-fno-pic", "-fno-pie", "-fno-unroll-loops", "-fno-vectorize",
           "-fno-slp-vectorize", "-ffreestanding", "-fno-builtin", "-mgeneral-regs-only",
           "-fno-stack-protector", "-fno-jump-tables", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
@@ -295,6 +325,8 @@ def main() -> int:
     words_out = []
     for addr, expect, new, what in WORD_PATCHES:
         assert lib[addr:addr + 4] == bytes.fromhex(expect), f"unexpected instruction at 0x{addr:x} ({what})"
+        if feature_of(_F64, addr, what) not in ENABLED:
+            continue
         m = re.fullmatch(r"b 0x([0-9a-f]+)", new)
         w = re.fullmatch(r"word ([0-9a-f]{8})", new)
         assert m or w, f"unsupported word patch {new!r}"
@@ -317,6 +349,8 @@ def main() -> int:
         old = bytes.fromhex(expect); rep = bytes.fromhex(new)
         assert len(old) == len(rep) and len(rep) % 2 == 0, f"bad 32-bit patch at 0x{addr:x}"
         assert lib32[addr:addr + len(old)] == old, f"unexpected bytes at 32-bit 0x{addr:x} ({what})"
+        if feature_of(_F32, addr, what) not in ENABLED:
+            continue
         lib32[addr:addr + len(rep)] = rep
         words32_out.append({"address": addr, "expect": expect, "new": new, "what": what})
         print(f"word32 0x{addr:x}: {expect} -> {new} ({what})")
@@ -340,7 +374,10 @@ def main() -> int:
     write_member(data, z, LIB32, lib32)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     OUT_APK.write_bytes(data)
+    if ABI != "both":
+        drop_other_abi(OUT_APK, "lib/armeabi-v7a/" if ABI == "arm64" else "lib/arm64-v8a/")
     zipfile.ZipFile(OUT_APK).testzip()
+    print("features: " + ", ".join(f + ("" if f in ENABLED else " (off)") for f in FEATURE_NAMES) + f"; CPUs: {ABI}")
     lib_sha = hashlib.sha256(lib).hexdigest()
     print(f"patch code {len(code)} of {CAVE_LEN} bytes at 0x{CAVE:x}; lib sha256 {lib_sha}")
 
@@ -354,10 +391,29 @@ def main() -> int:
         "word_patches": words_out,
         "library32": LIB32, "word_patches_32": words32_out,
         "cave32": {"text": CAVE32_TEXT, "address": CAVE32, "code": code32.hex()}, "hooks_32": hooks32_out,
+        "features": {f: f in ENABLED for f in FEATURE_NAMES}, "abi": ABI,
     }, indent=1) + "\n", encoding="utf-8")
     print(f"patch data {PATCH_DATA}")
     build_client()
     return 0
+
+
+def drop_other_abi(apk: Path, prefix: str) -> None:
+    """Rewrite the APK without the members under prefix (the other CPU's library). Every other member keeps its
+    name, date, compression and attributes; zipalign runs afterwards."""
+    tmp = apk.with_suffix(".abi.apk")
+    with zipfile.ZipFile(apk) as zin, zipfile.ZipFile(tmp, "w") as zout:
+        dropped = 0
+        for info in zin.infolist():
+            if info.filename.startswith(prefix):
+                dropped += 1
+                continue
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type, zi.external_attr = info.compress_type, info.external_attr
+            zout.writestr(zi, zin.read(info.filename))
+    assert dropped, f"no {prefix} members"
+    tmp.replace(apk)
+    print(f"removed {dropped} member(s) under {prefix}")
 
 
 def build_client() -> None:
@@ -376,8 +432,13 @@ def build_client() -> None:
 def configure(argv: list[str]) -> None:
     """Optional overrides for use outside the project layout (defaults: the project's paths)."""
     import argparse
-    global SRC_APK, OUT_DIR, OUT_APK, CLIENT_APK, CLIENT_SIGNED, PATCH_DATA, NDK, BUILD_TOOLS, DEBUG_KEYSTORE
-    ap = argparse.ArgumentParser(description="Build the RETR0 client APK and patch_data.json from an original RR3 14.0.1 APK.")
+    global SRC_APK, OUT_DIR, OUT_APK, CLIENT_APK, CLIENT_SIGNED, PATCH_DATA, NDK, BUILD_TOOLS, DEBUG_KEYSTORE, ENABLED, ABI
+    ap = argparse.ArgumentParser(
+        description="Build the RETR0 client APK and patch_data.json from an original RR3 14.0.1 APK.",
+        epilog="features (all on by default): " + "; ".join(f"{n} = {t}" for n, t, _ in FEATURES))
+    ap.add_argument("--without", default="", help="comma-separated features to leave out (see below)")
+    ap.add_argument("--abi", choices=("both", "arm64", "armv7"), default="both",
+                    help="which game library to keep: both (default), arm64 (64-bit devices) or armv7 (32-bit devices)")
     ap.add_argument("--apk", type=Path, help="your original real-racing-3-14-0-1.apk (SHA-256 checked)")
     ap.add_argument("--out", type=Path, help="output folder")
     ap.add_argument("--ndk-bin", type=Path, help="NDK llvm bin folder (clang, ld.lld, llvm-objcopy, llvm-nm)")
@@ -391,6 +452,12 @@ def configure(argv: list[str]) -> None:
     NDK = a.ndk_bin or NDK
     BUILD_TOOLS = a.build_tools or BUILD_TOOLS
     DEBUG_KEYSTORE = a.keystore or DEBUG_KEYSTORE
+    off = {w.strip() for w in a.without.split(",") if w.strip()}
+    unknown = off - set(FEATURE_NAMES)
+    if unknown:
+        ap.error(f"unknown feature(s): {', '.join(sorted(unknown))} (known: {', '.join(FEATURE_NAMES)})")
+    ENABLED = set(FEATURE_NAMES) - off
+    ABI = a.abi
 
 
 if __name__ == "__main__":

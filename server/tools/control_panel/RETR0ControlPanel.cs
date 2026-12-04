@@ -3155,6 +3155,24 @@ namespace Retr0
         readonly TextBox txtPatchApk = SearchBox(), txtPatchOut = SearchBox();
         readonly Toggle chkPatchLan = new Toggle("Also build the LAN client (RETR0 link)", true, Ui.P(32));
         const string PatcherTool = @"tools\apk_patcher\retr0_patcher.py";
+        // Optional features (run 57; owner: "what options can we give the user to patch their game"). Names and defaults
+        // match FEATURES in store_grant_patch\build_patch.py (`retr0_patcher.py features` lists them); all on = the
+        // standard client, byte-identical to builds made before options existed.
+        static readonly string[][] PatchFeatures = {
+            new[] { "level4_fix", "Level 4 crash fix" },
+            new[] { "time_trials", "Time Trials without a login" },
+            new[] { "multiplayer", "Online Multiplayer (no login or 3G block, rating shown)" },
+            new[] { "race_teams", "Race Teams without a login" },
+            new[] { "store_available", "Store always available (64-bit)" },
+            new[] { "unlimited_drive", "Unlimited Drive (gameplay change, 64-bit)" },
+        };
+        readonly List<Toggle> patchFeatureToggles = new List<Toggle>();
+        readonly ThemedCombo cboPatchAbi = new ThemedCombo(), cboPatchSigned = new ThemedCombo();
+        readonly TextBox txtPatchServer = SearchBox();
+        static readonly string[] PatchAbiValues = { "both", "arm64", "armv7" };
+        static readonly string[] PatchSignedValues = { "debug", "none" };
+        static readonly System.Text.RegularExpressions.Regex PatchServerRx =
+            new System.Text.RegularExpressions.Regex(@"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?$");
 
         Page PatcherPage()
         {
@@ -3165,7 +3183,7 @@ namespace Retr0
             txtPatchApk.Text = File.Exists(orig) ? orig : "";
             txtPatchOut.Text = Path.Combine(root, @"client\apk\built");
 
-            var card = new Card("Build", "store grants, server redirect, Time Trial, multiplayer, Race Teams and level-4 fixes; optional LAN link");
+            var card = new Card("Your APK", "always applied: server redirect, store grants and player name; the rest is chosen under Options");
             var f1 = card.Add(Flow());
             f1.Controls.Add(new FieldBox("Your RR3 14.0.1 APK (only read)", txtPatchApk, Ui.P(520)));
             Btn(f1, "Browse...", G.OpenFile, BtnKind.Normal, delegate
@@ -3180,9 +3198,42 @@ namespace Retr0
                 using (var d = new FolderBrowserDialog { Description = "Folder for the built RETR0 client APKs" })
                     if (d.ShowDialog(this) == DialogResult.OK) txtPatchOut.Text = d.SelectedPath;
             });
-            var f3 = card.Add(Flow());
-            f3.Controls.Add(chkPatchLan);
-            var f4 = card.Add(Flow());
+            p.AddRow(false, 12, card);
+
+            var opt = new Card("Options", "the defaults build the standard RETR0 client");
+            var ff = opt.Add(Flow());
+            foreach (var f in PatchFeatures)
+            {
+                var t = new Toggle(f[1], true, Ui.P(32)) { Tag = f[0] };
+                patchFeatureToggles.Add(t);
+                ff.Controls.Add(t);
+            }
+            var fo = opt.Add(Flow());
+            cboPatchAbi.Items.AddRange(new object[] { "Both (64-bit and 32-bit devices)", "64-bit devices only (arm64)", "32-bit devices only (armv7)" });
+            cboPatchAbi.SelectedIndex = 0; cboPatchAbi.Width = Ui.P(300);
+            fo.Controls.Add(new FieldBox("Devices", cboPatchAbi, Ui.P(300)));
+            cboPatchSigned.Items.AddRange(new object[] { "Debug key (installs on any device)", "None (in-place swap copies only)" });
+            cboPatchSigned.SelectedIndex = 0; cboPatchSigned.Width = Ui.P(300);
+            fo.Controls.Add(new FieldBox("Signed copies", cboPatchSigned, Ui.P(300)));
+            var fl = opt.Add(Flow());
+            fl.Controls.Add(chkPatchLan);
+            fl.Controls.Add(new FieldBox("Server address (LAN client; empty = find it on the network)", txtPatchServer, Ui.P(360)));
+            chkPatchLan.CheckedChanged += delegate { txtPatchServer.Enabled = chkPatchLan.Checked; };
+            var fr = opt.Add(Flow());
+            Btn(fr, "Reset to defaults", G.Repair, BtnKind.Normal, delegate
+            {
+                foreach (var t in patchFeatureToggles) t.Checked = true;
+                cboPatchAbi.SelectedIndex = 0; cboPatchSigned.SelectedIndex = 0; chkPatchLan.Checked = true; txtPatchServer.Text = "";
+            });
+            opt.Add(new Hint("Unticking a feature leaves that change out of the game. Unlimited Drive is the only gameplay change; the others " +
+                             "make features work without EA's login, Google Play or the level-4 crash. Server address: an IPv4 address with an " +
+                             "optional port (for example 203.0.113.5:8780) built into the LAN client, which then connects there instead of " +
+                             "searching the network; a retr0_server.txt on the device still wins. Signing with your own keystore is in the " +
+                             "RETR0-Client patcher window and on the command line (retr0_patcher.py build --signed own)."));
+            p.AddRow(false, 12, opt);
+
+            var run = new Card("Build", "output appears in the log below");
+            var f4 = run.Add(Flow());
             Btn(f4, "Check tools", G.Check, BtnKind.Normal, delegate { PatcherRun("check", "Check APK patcher tools"); });
             Btn(f4, "Build", G.Play, BtnKind.Primary, delegate { PatcherBuild(false); });
             Btn(f4, "Build and use for devices...", G.Send, BtnKind.Normal, delegate { PatcherBuild(true); });
@@ -3191,13 +3242,42 @@ namespace Retr0
                 if (Directory.Exists(txtPatchOut.Text)) Process.Start("explorer.exe", Q(txtPatchOut.Text));
                 else MessageBox.Show(this, "The output folder does not exist yet.", "APK patcher");
             });
-            card.Add(new Hint("Check tools lists what the build needs: a JDK, the Android SDK (build-tools, a platform), the NDK and, for the LAN " +
-                              "client, apktool. Build writes rr3_14.0.1_retr0_client.apk and, with the LAN client, rr3_14.0.1_retr0_lan_client.apk, " +
-                              "each with a _signed copy for a new install. \"Use for devices\" also copies them into client\\apk (the old ones are " +
-                              "kept in client\\apk\\before_<time>), where Phone & tablet set-up and the emulator's Apply client take them from. " +
-                              "Output appears in the log below."));
-            p.AddRow(false, 12, card);
+            run.Add(new Hint("Check tools lists what the build needs: a JDK, the Android SDK (build-tools, a platform), the NDK and, for the LAN " +
+                             "client, apktool. Build writes rr3_14.0.1_retr0_client.apk and, with the LAN client, rr3_14.0.1_retr0_lan_client.apk, " +
+                             "each with a _signed copy for a new install unless Signed copies is None. \"Use for devices\" also copies them into " +
+                             "client\\apk (the old ones are kept in client\\apk\\before_<time>), where Phone & tablet set-up and the emulator's " +
+                             "Apply client take them from."));
+            p.AddRow(false, 12, run);
             return p;
+        }
+
+        /// <summary>The option arguments for retr0_patcher.py build, or null after telling the user what is wrong.</summary>
+        string PatcherOptionArgs()
+        {
+            var sb = new System.Text.StringBuilder();
+            if (!chkPatchLan.Checked) sb.Append(" --no-lan");
+            var off = new List<string>();
+            foreach (var t in patchFeatureToggles) if (!t.Checked) off.Add((string)t.Tag);
+            if (off.Count > 0) sb.Append(" --without " + string.Join(",", off));
+            string abi = PatchAbiValues[Math.Max(0, cboPatchAbi.SelectedIndex)];
+            if (abi != "both") sb.Append(" --abi " + abi);
+            string server = txtPatchServer.Text.Trim();
+            if (chkPatchLan.Checked && server.Length > 0)
+            {
+                var m = PatchServerRx.Match(server);
+                bool ok = m.Success;
+                for (int i = 1; ok && i <= 4; i++) ok = int.Parse(m.Groups[i].Value) <= 255;
+                if (ok && m.Groups[5].Success) { int port = int.Parse(m.Groups[5].Value); ok = port >= 1 && port <= 65535; }
+                if (!ok)
+                {
+                    MessageBox.Show(this, "The server address must be an IPv4 address with an optional port, for example 203.0.113.5 or 203.0.113.5:8780.", "APK patcher");
+                    return null;
+                }
+                sb.Append(" --server " + server);
+            }
+            string signed = PatchSignedValues[Math.Max(0, cboPatchSigned.SelectedIndex)];
+            if (signed != "debug") sb.Append(" --signed " + signed);
+            return sb.ToString();
         }
 
         void PatcherRun(string args, string title)
@@ -3215,7 +3295,9 @@ namespace Retr0
             string apk = txtPatchApk.Text.Trim(), outDir = txtPatchOut.Text.Trim();
             if (apk.Length == 0 || !File.Exists(apk)) { MessageBox.Show(this, "Choose your Real Racing 3 14.0.1 APK first.", "APK patcher"); return; }
             if (outDir.Length == 0) { MessageBox.Show(this, "Choose an output folder first.", "APK patcher"); return; }
-            string args = "build --apk " + Q(apk) + " --out " + Q(outDir) + (chkPatchLan.Checked ? "" : " --no-lan");
+            string opts = PatcherOptionArgs();
+            if (opts == null) return;
+            string args = "build --apk " + Q(apk) + " --out " + Q(outDir) + opts;
             if (useForDevices)
             {
                 string dest = Path.Combine(root, @"client\apk");
