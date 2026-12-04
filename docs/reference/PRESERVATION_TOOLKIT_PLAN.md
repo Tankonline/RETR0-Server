@@ -10,7 +10,7 @@ stages after it. Evidence lives in the referenced documents; nothing here is new
 |---|---|
 | 1 Audit | DONE (this file, 2026-11-20) |
 | 2 Gift re-test (16 Gold, product 10051) | **DONE, works** (run 32, STORE_PRESERVATION_GRANTS.md SP-16): server fix = gift kind 2 |
-| 3 Gift expansion (R$, M$, other reward types, cars) | R$/M$ **DONE** (run 33, SP-17); **custom amounts and cars DONE** (run 34, SP-18); other reward types (car_upgrades, vp, driver_level ...) parse but are untested; a car id -> name list is still needed |
+| 3 Gift expansion (R$, M$, other reward types, cars) | R$/M$ **DONE** (run 33, SP-17); **custom amounts and cars DONE** (run 34, SP-18); other reward types (car_upgrades, vp, driver_level ...) parse but are untested; car id -> name list **DONE** and gifts to one player (by username / device) **DONE** (run 40, SP-20) |
 | 4 Save/profile investigation | PARTLY DONE earlier (format fully known, SV-01..SV-27); currency editing BLOCKED on an owner decision (D1) |
 | 5 Save backup/restore | NOT STARTED (game has its own local backup cheat, see below) |
 | 6 Corner-tap gesture | NOT STARTED |
@@ -91,6 +91,10 @@ grant tests**. 59 tests pass.
 - **D2 - debug menu approach.** Reusing the built-in `MainMenuCheatScreen` (already has currency, car, career, save
   and validation tools, uses the game's own UI) versus building a new RETR0 overlay. Reuse is far smaller and safer;
   the corner-tap gesture would then just open it.
+
+**Update (owner, 2026-11-25): D1 changed to option (c), rule lifted.** The protected-value scheme is decoded
+(SAVE_SYSTEM_ANALYSIS SV-28) and the save editor (`06_RECONSTRUCTION/BACKEND/save_editor/`) can set fame and
+Gold/R$/M$ on copies (run 38). The text below is the earlier decision, kept for history.
 
 **Decision (owner, 2026-11-20): D1 = option (b), D2 = reuse.** Currency changes in the debug menu use the game's
 own cheats ("Give gold:", "Give money:" and similar), in a clearly marked RETR0 debug build. The protected save values

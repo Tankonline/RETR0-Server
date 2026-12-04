@@ -57,9 +57,11 @@ Last updated: 2026-11-14.
 
 | ID | Component | Status |
 |---|---|---|
-| D-01 | Save-file reader/writer (clean-room, from `SAVE_SYSTEM_ANALYSIS.md`) | IN PROGRESS (structural reader `SCRIPTS/save_decode.py` parses every save byte-exactly; a writer must reproduce key interning, the checksum and the XOR stream, and must target copies only) |
+| D-01 | Save-file reader/writer (clean-room, from `SAVE_SYSTEM_ANALYSIS.md`) | DONE (2026-11-25): `06_RECONSTRUCTION/BACKEND/save_editor/` reads and writes every save byte-exactly, decodes 278/291 protected values (SV-28..SV-30), edits level/XP/currencies/any field; control panel Save editor page with importer and adb push |
 | D-02 | Vehicle data model and loader | BLOCKED on C-01 |
 | D-03 | Offline replacement for CloudCell bootstrap and config (local, independently operated) | IN PROGRESS: local service first slice (auth, sync dispatch, cloud-save store; `06_RECONSTRUCTION/BACKEND/local_service`, NW-80..84). Earlier: clean-room codec `06_RECONSTRUCTION/BACKEND/cloudcell_codec` (tests 29/29). Endpoint logic blocked on sub-request formats |
+| D-04 | Weekly Time Trials served by the RETR0 server | DONE (first version, 2026-11-26): rescheduled `events.dat` delivered as an asset update (NW-104), panel Time trials page; leaderboards answered empty. Next: automatic random schedule, real leaderboards, first-download stall |
+| D-05 | Level-4 crash (exclusive offer, series 1751) | DONE in the RETR0 client (`0x1528f98` patch, run 42); LAN client not rebuilt yet |
 
 ## Phase E — Validation
 

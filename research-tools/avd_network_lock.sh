@@ -7,8 +7,11 @@
 #     replies to connections started from outside -> allowed (adb's own link)
 #     anything else leaving the emulator -> REJECT
 # The rules are NOT persistent: run `lock` again after every emulator boot, before starting the game.
+# --allow-host-udp (run 47, owner-approved 2026-11-26): also lets UDP reach 10.0.2.2 = THIS PC only (the emulator's
+# alias for the host's 127.0.0.1), for the RETR0 online-multiplayer master/race servers. The internet stays blocked.
 #
 # Usage:  bash 08_TESTING/runtime/avd_network_lock.sh lock|unlock|status [-s emulator-5554] [--allow-dns]
+#                                                     [--allow-host-udp]
 set -euo pipefail
 export MSYS_NO_PATHCONV=1            # Git Bash on Windows: do not rewrite /system/... paths
 
@@ -17,10 +20,12 @@ ACTION="${1:-status}"
 shift || true
 SERIAL_ARGS=()
 ALLOW_DNS=0
+ALLOW_HOST_UDP=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -s) SERIAL_ARGS=(-s "$2"); shift 2 ;;
     --allow-dns) ALLOW_DNS=1; shift ;;   # DNS to the emulator resolver 10.0.2.3 only; pair with -dns-server 127.0.0.1
+    --allow-host-udp) ALLOW_HOST_UDP=1; shift ;;   # UDP to 10.0.2.2 (this PC) only
     *) echo "unknown option $1"; exit 1 ;;
   esac
 done
@@ -64,6 +69,9 @@ case "$ACTION" in
       if [[ $ALLOW_DNS == 1 && $t == iptables ]]; then
         adbsh "$t -w -A RETR0_LOCK -d 10.0.2.3/32 -p udp --dport 53 -j RETURN
                $t -w -A RETR0_LOCK -d 10.0.2.3/32 -p tcp --dport 53 -j RETURN"
+      fi
+      if [[ $ALLOW_HOST_UDP == 1 && $t == iptables ]]; then
+        adbsh "$t -w -A RETR0_LOCK -d 10.0.2.2/32 -p udp -j RETURN"
       fi
       adbsh "$t -w -A RETR0_LOCK -j REJECT
              $t -w -C OUTPUT -j RETR0_LOCK 2>/dev/null || $t -w -I OUTPUT 1 -j RETR0_LOCK"

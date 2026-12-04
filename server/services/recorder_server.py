@@ -36,8 +36,8 @@ import re
 import socket
 import threading
 import time
-import urllib.error
-import urllib.request
+import http.client
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -162,26 +162,36 @@ def make_handler(rules: list[dict], out: Path, lan: bool = False):
             print(f"{n:6} {self.command:4} {host or '-':32} {path[:70]:70} -> {status} {len(data)}B", flush=True)
 
         def _proxy(self, base: str, body: bytes):
-            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "x-retr0-host")}
-            req = urllib.request.Request(base.rstrip("/") + self.path, data=body if body else None,
-                                         method=self.command, headers=hdrs)
-            # An occasional connection reset on the local hop to the sync service (seen in LAN tests, run 35) is
-            # retried once, but only for methods that are safe to repeat; a POST (a sync batch) is never replayed.
+            hdrs = {k: v for k, v in self.headers.items()
+                    if k.lower() not in ("host", "content-length", "connection", "x-retr0-host", "x-retr0-client")}
+            # The sync service only sees this proxy's loopback address; pass on the device's own address (set here,
+            # never taken from the device) so the operator can tell LAN players apart.
+            hdrs["X-RETR0-Client"] = self.client_address[0]
+            # Run 46: the hop to the sync service asks for keep-alive and this proxy closes the connection itself
+            # after reading the whole reply. urllib always sent "Connection: close", so the service closed first,
+            # and on this machine a server-side close on loopback often reached the client as a reset before the
+            # reply was read (589 of 2,188 sync POSTs answered 502; 16 of 40 in a replay test, 0 of 60 this way).
+            # The game showed those 502s as "Connection error" (e.g. the Weekly Time Trial leaderboard).
+            u = urllib.parse.urlsplit(base)
+            conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+            hdrs["Connection"] = "keep-alive"
+            # A reset is still retried once, but only for methods that are safe to repeat; a POST (a sync batch)
+            # is never replayed.
             attempts = 2 if self.command in ("GET", "HEAD", "PUT") else 1
             reset = (ConnectionResetError, ConnectionAbortedError)
             for attempt in range(attempts):
-                last = attempt + 1 == attempts
+                conn = conn_cls(u.hostname, u.port, timeout=30)
                 try:
-                    with urllib.request.urlopen(req, timeout=30) as r:
-                        return r.status, r.read(), r.headers.get("Content-Type", "application/octet-stream"), {}
-                except urllib.error.HTTPError as e:          # a normal error reply from the target: pass it on
-                    return e.code, e.read(), e.headers.get("Content-Type", "text/plain"), {}
+                    conn.request(self.command, u.path.rstrip("/") + self.path, body=body if body else None,
+                                 headers=hdrs)
+                    r = conn.getresponse()
+                    data = r.read()
+                    return r.status, data, r.getheader("Content-Type", "application/octet-stream"), {}
                 except reset:
-                    if last:
+                    if attempt + 1 == attempts:
                         raise
-                except urllib.error.URLError as e:
-                    if last or not isinstance(e.reason, reset):
-                        raise
+                finally:
+                    conn.close()
             raise RuntimeError("unreachable")
 
         def _file(self, rule: dict, path: str):

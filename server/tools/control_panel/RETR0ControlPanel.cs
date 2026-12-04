@@ -19,6 +19,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -108,7 +109,9 @@ namespace Retr0
             Doc = "", Play = "", Stop = "", Restart = "", Info = "", Theme = "",
             Warn = "", Copy = "", Clear = "", Down = "", Up = "", Send = "",
             Edit = "", Devices = "", Check = "", Undo = "", Repair = "", Delete = "",
-            OpenFile = "", OpenFolder = "", Console = "";
+            OpenFile = "", OpenFolder = "", Console = "", Timer = "\uE916", Tablet = "\uE70A",
+            Shop = "\uE719", Shield = "\uEA18", People = "\uE716", Settings = "\uE713",
+            Team = "\uE902", Assets = "\uE7B8";
     }
 
     static class Ui
@@ -472,6 +475,9 @@ namespace Retr0
                 {
                     int before = ClientSize.Width;
                     Arrange();
+                    // ScrollableControl.OnLayout applies AutoScrollMinSize (shows/hides the scrollbar). Without this
+                    // call a page taller than the window had no scrollbar at all (Save editor after run 57's card).
+                    base.OnLayout(e);
                     if (ClientSize.Width == before) break;
                 }
             }
@@ -517,8 +523,11 @@ namespace Retr0
             }
             if (fills > 0)
             {
-                int share = (ClientSize.Height - fixedH) / fills;
-                foreach (var ln in lines) if (ln.Fill) ln.H = Math.Max(ln.H, share);
+                // A fill row (a list or log card) never shrinks below FillMin: in a short window it used to squeeze
+                // to its header, the rows under the fold were cut off and the page had nothing to scroll. Now the
+                // page grows past the window and scrolls instead.
+                int share = (ClientSize.Height - fixedH) / fills, fillMin = Ui.P(300);
+                foreach (var ln in lines) if (ln.Fill) ln.H = Math.Max(Math.Max(ln.H, fillMin), share);
             }
             int y = Padding.Top; var off = AutoScrollPosition;
             foreach (var ln in lines)
@@ -678,7 +687,8 @@ namespace Retr0
             Font = Ui.Body; Cursor = Cursors.Hand; FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0;
         }
         public bool Selected { get { return selected; } set { if (selected != value) { selected = value; Invalidate(); } } }
-        public string Badge { get { return badge; } set { if (badge != value) { badge = value; Invalidate(); } } }
+        // The rail repaints too: a collapsed group header shows a dot when one of its pages has a badge.
+        public string Badge { get { return badge; } set { if (badge != value) { badge = value; Invalidate(); if (Parent != null) Parent.Invalidate(true); } } }
         protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnPaint(PaintEventArgs e)
@@ -703,19 +713,89 @@ namespace Retr0
         }
     }
 
+    // A collapsible category header in the rail ("SERVER", "DEVICES", ...). Click toggles its pages.
+    sealed class NavGroup : Button
+    {
+        bool expanded = true, hot;
+        public readonly List<NavButton> Items = new List<NavButton>();
+        public NavGroup(string title)
+        {
+            Ui.UserPainted(this);
+            Text = title; Font = Ui.SemiSmall; Cursor = Cursors.Hand; FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0;
+        }
+        public bool Expanded { get { return expanded; } set { if (expanded != value) { expanded = value; Invalidate(); } } }
+        protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var t = Theme.T; var g = e.Graphics; g.Clear(Ui.Surface(this)); Ui.Smooth(g);
+            if (hot) Ui.FillRound(g, t.Card2, new RectangleF(0, 0, Width - 1, Height - 1), Ui.P(6));
+            if (Focused && ShowFocusCues) Ui.DrawRound(g, t.Acc, new RectangleF(1, 1, Width - 3, Height - 3), Ui.P(6), 1f);
+            Color fg = hot ? t.Ink : t.Dim;
+            // chevron: down when open, right when closed
+            float cx = Ui.P(21), cy = Height / 2f, s = Ui.P(4);
+            using (var p = new Pen(fg, Math.Max(1.2f, Ui.P(1) * 1.4f)))
+            {
+                if (expanded) g.DrawLines(p, new[] { new PointF(cx - s, cy - s / 2), new PointF(cx, cy + s / 2), new PointF(cx + s, cy - s / 2) });
+                else g.DrawLines(p, new[] { new PointF(cx - s / 2, cy - s), new PointF(cx + s / 2, cy), new PointF(cx - s / 2, cy + s) });
+            }
+            int x = Ui.Glyph != null ? Ui.P(42) : Ui.P(32), right = Width - Ui.P(10);
+            if (!expanded && Items.Any(i => !string.IsNullOrEmpty(i.Badge)))
+            {
+                float d = Ui.P(8);
+                using (var b = new SolidBrush(t.Warn)) g.FillEllipse(b, right - d, cy - d / 2, d, d);
+                right -= Ui.P(16);
+            }
+            Ui.Text(g, Text.ToUpperInvariant(), Ui.SemiSmall, fg, new Rectangle(x, 0, Math.Max(0, right - x), Height));
+        }
+    }
+
     sealed class Rail : Panel
     {
         public readonly List<NavButton> Items = new List<NavButton>();
+        public readonly List<NavGroup> Groups = new List<NavGroup>();
+        readonly List<Control> order = new List<Control>();
+        readonly Dictionary<NavButton, NavGroup> groupOf = new Dictionary<NavButton, NavGroup>();
+        NavGroup current;
         readonly string folder;
         public Rail(string folder)
         {
             this.folder = folder; Dock = DockStyle.Left; Width = Ui.P(200); DoubleBuffered = true; ResizeRedraw = true;
         }
-        public NavButton Add(NavButton b) { Items.Add(b); Controls.Add(b); return b; }
+        public NavButton Add(NavButton b)
+        {
+            Items.Add(b); order.Add(b); Controls.Add(b);
+            if (current != null) { current.Items.Add(b); groupOf[b] = current; }
+            return b;
+        }
+        // Pages added after this go under the header until the next Group() or EndGroup().
+        public NavGroup Group(string title)
+        {
+            var g = new NavGroup(title);
+            g.Click += delegate { g.Expanded = !g.Expanded; PerformLayout(); };
+            Groups.Add(g); order.Add(g); Controls.Add(g); current = g;
+            return g;
+        }
+        public void EndGroup() { current = null; }
+        // Opens the group holding a page, so the selected page is never hidden.
+        public void Reveal(NavButton b)
+        {
+            NavGroup g;
+            if (groupOf.TryGetValue(b, out g) && !g.Expanded) { g.Expanded = true; PerformLayout(); }
+        }
         protected override void OnLayout(LayoutEventArgs e)
         {
-            int y = Ui.P(10);
-            foreach (var b in Items) { b.SetBounds(Ui.P(8), y, Width - Ui.P(17), Ui.P(38)); y += Ui.P(41); }
+            int y = Ui.P(10), w = Width - Ui.P(17);
+            foreach (var c in order)
+            {
+                var g = c as NavGroup;
+                if (g != null) { y += Ui.P(6); g.SetBounds(Ui.P(8), y, w, Ui.P(28)); y += Ui.P(30); continue; }
+                var b = (NavButton)c; NavGroup owner;
+                bool show = !groupOf.TryGetValue(b, out owner) || owner.Expanded;
+                b.Visible = show;
+                if (show) { b.SetBounds(Ui.P(8), y, w, Ui.P(36)); y += Ui.P(38); }
+            }
+            Invalidate();
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -1068,6 +1148,7 @@ namespace Retr0
         readonly ToolTip tips = new ToolTip();
         readonly ContextMenuStrip fileMenu = new ContextMenuStrip();
         volatile bool adbBusy;
+        static readonly string userSerial = Environment.GetEnvironmentVariable("ANDROID_SERIAL");   // set by the user: respected
         int running;
 
         // new UI parts
@@ -1088,6 +1169,8 @@ namespace Retr0
             new Svc { Key = "dns", Short = "DNS", Name = "DNS logger", Addr = "127.0.0.1 (udp 53)", Log = "dns.err.log" },
             new Svc { Key = "cdn", Short = "CDN :8780", Name = "CDN (recorder_server)", Addr = "127.0.0.1:8780", Log = "cdn.err.log" },
             new Svc { Key = "sync", Short = "Sync :8781", Name = "Sync (retr0_local_service)", Addr = "127.0.0.1:8781", Log = "sync.log" },
+            // index 3: started only With sync (retr0_server.ps1); listens on UDP 60000-60002
+            new Svc { Key = "mp", Short = "Multiplayer", Name = "Multiplayer (mp_udp_logger)", Addr = "udp 60000-60002", Log = "mp.err.log" },
         };
         bool statusKnown, emuKnown, emuOn; string emuState = "";
         DateTime lastServerCommand = DateTime.MinValue, stoppedAt = DateTime.MinValue;
@@ -1095,6 +1178,17 @@ namespace Retr0
         // gifts
         sealed class GiftRow { public long Id; public string Status, Product, Reward, Queued, Delivered, Note; }
         List<GiftRow> gifts = new List<GiftRow>();
+        // players (run 40): one game install on one device, as the sync service saw it (state.json "players")
+        sealed class PlayerRow { public string Key, Name, Model, Address; public long LastSeen; public int Waiting; }
+        sealed class TargetItem
+        {
+            public string Query, Label;
+            public override string ToString() { return Label; }
+        }
+        List<PlayerRow> players = new List<PlayerRow>();
+        readonly ThemedCombo cboTarget = new ThemedCombo();
+        readonly TextBox txtTargetName = new TextBox();
+        readonly ThemedList lvPlayers = new ThemedList();
         string giftFilter = "all";
         DateTime giftStamp = DateTime.MinValue;
         Dictionary<long, string> giftSeen;
@@ -1136,7 +1230,7 @@ namespace Retr0
             Controls.Add(header);
 
             statusTimer.Interval = 4000;
-            statusTimer.Tick += delegate { RefreshStatus(); };
+            statusTimer.Tick += delegate { RefreshStatus(); if (currentPage == "mp") LoadMp(); };
             statusTimer.Start();
             logTimer.Interval = 2000;
             logTimer.Tick += delegate { if (chkFollow.Checked && currentPage == "lg") LoadLog(); };
@@ -1159,6 +1253,7 @@ namespace Retr0
                 }
                 catch { }
                 RefreshStatus();
+                LoadSales(false);
                 Log("RETR0 Server control panel. Folder: " + root);
                 Feed("Control panel opened", FeedKind.Quiet);
                 UpdateDock();
@@ -1175,12 +1270,30 @@ namespace Retr0
             split.Panel1.Controls.Add(host);
             split.Panel1.Controls.Add(rail);
 
+            // Rail categories (owner, 2026-12-04: "organising the left side here into drop down catagories").
+            // Groups start closed; the group of the page on screen opens itself, a click on a header toggles it.
             AddPage("ov", "Overview", G.Overview, OverviewPage());
+            rail.Group("Server");
             AddPage("sv", "Server", G.Server, ServerPage());
-            AddPage("em", "Emulator & client", G.Phone, ClientPage());
-            AddPage("gf", "Gifts", G.Gift, GiftsPage());
+            AddPage("ss", "Server settings", G.Settings, SettingsPage());
+            AddPage("mp", "Multiplayer", G.Devices, MultiplayerPage());
             AddPage("fl", "Files", G.Folder, FilesPage());
             AddPage("lg", "Logs", G.Doc, LogsPage());
+            rail.Group("Devices");
+            AddPage("em", "Emulator & client", G.Phone, ClientPage());
+            AddPage("ph", "Phone & tablet", G.Tablet, PhonePage());
+            rail.Group("Players & saves");
+            AddPage("pl", "Players & leaderboards", G.People, PlayersPage());
+            AddPage("rt", "Race Teams", G.Team, RaceTeamsPage());
+            AddPage("se", "Save editor", G.Edit, SaveEditorPage());
+            AddPage("gf", "Gifts", G.Gift, GiftsPage());
+            rail.Group("Store & content");
+            AddPage("st", "Store & sales", G.Shop, StorePage());
+            AddPage("sg", "Store grants", G.Shield, GrantsPage());
+            AddPage("wt", "Time trials", G.Timer, TimeTrialPage());
+            AddPage("as", "Assets", G.Assets, AssetsPage());
+            rail.EndGroup();
+            foreach (var g in rail.Groups) g.Expanded = false;
 
             toast = new Toast { Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
             Btn(toast.Actions, "Restart server", G.Restart, BtnKind.Primary, delegate { HideToast(); ServerCommand("restart" + SyncArg(), "Restart server"); }).Margin = new Padding(0, 0, Ui.P(6), 0);
@@ -1219,11 +1332,23 @@ namespace Retr0
             foreach (var kv in pages) if (kv.Key != key) kv.Value.Visible = false;
             pages[key].Visible = true; pages[key].BringToFront();
             if (toast.Visible) toast.BringToFront();
-            foreach (var n in rail.Items) n.Selected = n.Key == key;
+            foreach (var n in rail.Items) { n.Selected = n.Key == key; if (n.Selected) rail.Reveal(n); }
             if (key == "gf") LoadGifts();
+            if (key == "ov") LoadSales(false);
+            if (key == "st") LoadSales();
+            if (key == "sg") LoadApks();
+            if (key == "pl") LoadPlayersPage();
+            if (key == "rt") LoadRaceTeams();
+            if (key == "se") LoadCloudSaves();
+            if (key == "as") LoadAssets();
+            if (key == "ss") { LoadServerVars(); LoadIps(); }
+            if (key == "mp") LoadMp();
+            if (key == "ph") LoadPhones();
             if (key == "fl") LoadFiles();
             if (key == "lg") LoadLog();
             if (key == "sv") LoadDevices();
+            if (key == "wt" && !wttLoaded) { wttLoaded = true; WttRefresh(true); }
+            if (key == "se" && !saveStatusLoaded) { saveStatusLoaded = true; SaveTool("status", "Save editor status", true, delegate { LoadSaveFields(); }); }
         }
 
         static FlowLayoutPanel Flow()
@@ -1262,6 +1387,7 @@ namespace Retr0
             Btn(f2, "Play", G.Play, BtnKind.Primary, delegate { RunScript("client.cmd", "play", "Play"); });
             Btn(f2, "Client status", G.Info, BtnKind.Normal, delegate { RunScript("client.cmd", "status", "Client status"); });
             p.AddRow(false, 7, server, 5, emu);
+            p.AddRow(false, 12, OverviewStoreCard());
 
             var services = new Card("Services", null);
             tiles = services.Add(new ServiceTiles());
@@ -1293,7 +1419,7 @@ namespace Retr0
         Page ServerPage()
         {
             var p = new Page();
-            p.AddRow(false, 12, new PageTitle("Server", "Three Python services in services\\ · 127.0.0.1 only"));
+            p.AddRow(false, 12, new PageTitle("Server", "Python services in services\\ · multiplayer runs With sync"));
 
             var svc = new Card("Services (dns · cdn · sync)", null);
             var f = svc.Add(Flow());
@@ -1331,7 +1457,7 @@ namespace Retr0
                 it.SubItems.Add("…"); it.SubItems.Add(s.Addr); it.SubItems.Add(""); it.SubItems.Add("");
                 lvServices.Items.Add(it);
             }
-            lvServices.Height = Ui.P(26) * 4 + Ui.P(14);
+            lvServices.Height = Ui.P(26) * 5 + Ui.P(14);
             detail.Add(lvServices);
 
             var help = new Card("Help", null);
@@ -1344,6 +1470,293 @@ namespace Retr0
             p.AddRow(false, 8, detail, 4, help);
             p.AddRow(false, 12, devCard);
             return p;
+        }
+
+        // ------------------------------------------------------------------ multiplayer
+        // Reads the tail of runtime\mp_udp.jsonl (one JSON object per UDP packet, written by mp_udp_logger.py):
+        // who is connected, their racing names, and the server's notes (race start, countdown).
+        Label mpState;
+        readonly ThemedList lvMpPlayers = new ThemedList(), lvMpEvents = new ThemedList();
+        readonly Toggle chkMpResults = new Toggle("Send race results (experimental)", true, Ui.P(32));
+
+        Page MultiplayerPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Multiplayer", "real-time races · mp_udp_logger.py · UDP 60000-60002"));
+
+            var srv = new Card("Multiplayer server", "starts with the server when With sync is on");
+            mpState = new Hint("Checking…");
+            srv.Add(mpState);
+            var f = srv.Add(Flow());
+            chkMpResults.Margin = new Padding(0, 0, Ui.P(18), Ui.P(8));
+            f.Controls.Add(chkMpResults);
+            chkMpResults.CheckedChanged += delegate { ApplyMpResults(); };
+            ApplyMpResults();
+            Btn(f, "Restart server", G.Restart, BtnKind.Normal, delegate { ServerCommand("restart" + SyncArg(), "Restart server"); });
+            Btn(f, "Server output", G.Doc, BtnKind.Normal, delegate { ShowLog("mp.out.log"); });
+            Btn(f, "Packet log", G.OpenFile, BtnKind.Normal, delegate { Explore(Path.Combine(root, "runtime")); });
+            srv.Add(new Hint("How to race: open Online Multiplayer on both devices, choose a car, press GO on the emulator first, " +
+                             "then on the phone. The race starts 8 s after the second player joins. The emulator's GO can fail " +
+                             "(\"Unable to connect to game server\"): press Confirm, then GO again. Send race results = the " +
+                             "server answers the end-of-race request so the results screen shows everyone's time; it takes " +
+                             "effect on the next Start / Restart."));
+            p.AddRow(false, 12, srv);
+
+            var players = new Card("Players", "devices seen in the last 2 minutes");
+            lvMpPlayers.Columns.Add("Player", Ui.P(180));
+            lvMpPlayers.Columns.Add("Device", Ui.P(170));
+            lvMpPlayers.Columns.Add("Connected to", Ui.P(150));
+            lvMpPlayers.Columns.Add("Last packet", Ui.P(110));
+            lvMpPlayers.Columns.Add("Packets", Ui.P(80), HorizontalAlignment.Right);
+            lvMpPlayers.Height = Ui.P(26) * 4 + Ui.P(14);
+            players.Add(lvMpPlayers);
+
+            var events = new Card("Lobby and races", "latest first");
+            lvMpEvents.Columns.Add("Time", Ui.P(150));
+            lvMpEvents.Columns.Add("Event", Ui.P(520));
+            events.Add(lvMpEvents); events.FillRow = lvMpEvents; events.FillMin = Ui.P(220);
+            p.AddRow(false, 12, players);
+            p.AddRow(true, 12, events);
+            return p;
+        }
+
+        // ------------------------------------------------------------------ phone (real devices on USB)
+        readonly ThemedCombo cboPhone = new ThemedCombo();
+        Hint phoneState;
+
+        Page PhonePage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Phone & tablet", "a real device on USB · phone.cmd · plays over Wi-Fi"));
+
+            var dev = new Card("Device", "phones and tablets with USB debugging allowed; the emulator is left out");
+            var f1 = dev.Add(Flow());
+            cboPhone.Width = Ui.P(360);
+            var box = new FieldBox("Device", cboPhone, Ui.P(360));
+            f1.Controls.Add(box);
+            var rb = Btn(f1, "Refresh", G.Restart, BtnKind.Chip, delegate { LoadPhones(); });
+            rb.Margin = new Padding(0, Math.Max(0, box.Height - rb.Height), Ui.P(8), Ui.P(8));
+            phoneState = new Hint("Looking for devices…");
+            dev.Add(phoneState);
+            p.AddRow(false, 12, dev);
+
+            var setup = new Card("Set up", "keeps your progress");
+            var f2 = setup.Add(Flow());
+            Btn(f2, "Check phone", G.Info, BtnKind.Normal, delegate { PhoneCommand("status", "Check phone"); }, true);
+            Btn(f2, "Set up phone", G.Check, BtnKind.Primary, delegate { PhoneCommand("setup", "Set up phone"); }, true);
+            setup.Add(new Hint("Set up phone does the whole setup and skips steps that are already done: installs the game if " +
+                               "it is missing, swaps in the RETR0 LAN client in place (progress kept), points the multiplayer " +
+                               "server names on the device at this PC, starts the game once if its files are not unpacked yet, " +
+                               "copies the server's edited res.zip, then starts the game and waits until it reaches this server " +
+                               "(and copies its RETR0 username for the leaderboards). Takes a few minutes the first time."));
+            setup.Add(new Hint("Before: start the server with sync and LAN mode on (Server page), and put the device on the same " +
+                               "Wi-Fi. Needs root through adb (LineageOS: Developer options > Root access > ADB). Run it again " +
+                               "after a game update or when this PC's network address changes. Afterwards the USB cable can be unplugged."));
+            p.AddRow(false, 12, setup);
+
+            var save = new Card("Save", "the game's progress on this device");
+            var f3 = save.Add(Flow());
+            Btn(f3, "Back up save", G.Down, BtnKind.Normal, delegate { PhoneCommand("save-backup", "Back up phone save"); }, true);
+            Btn(f3, "Import save file…", G.OpenFile, BtnKind.Normal, delegate
+            {
+                using (var d = new OpenFileDialog
+                {
+                    Title = "Save to put on the device", CheckFileExists = true,
+                    Filter = "RR3 saves (*.tar;*.dat;*.bak)|*.tar;*.dat;*.bak|All files (*.*)|*.*",
+                    InitialDirectory = Path.Combine(root, "backups")
+                })
+                    if (d.ShowDialog(this) == DialogResult.OK) PhoneSaveImport(d.FileName, Path.GetFileName(d.FileName));
+            }, true);
+            Btn(f3, "Import save folder…", G.OpenFolder, BtnKind.Normal, delegate
+            {
+                using (var d = new FolderBrowserDialog { Description = "Folder that holds the save (a doc folder, or character.2.dat and the other *.2.dat files)" })
+                    if (d.ShowDialog(this) == DialogResult.OK) PhoneSaveImport(d.SelectedPath, d.SelectedPath);
+            }, true);
+            Btn(f3, "Copy save from emulator", G.Copy, BtnKind.Normal, delegate { PhoneSaveImport("emulator", "the emulator"); }, true);
+            Btn(f3, "Backups folder", G.OpenFolder, BtnKind.Chip, delegate
+            {
+                var s = SelectedPhoneQuiet();
+                Explore(Path.Combine(root, "backups", s == null ? "" : "phone_" + s));
+            }, true);
+            save.Add(new Hint("Back up save copies doc\\ and the game's save backups to backups\\phone_<serial>\\saves as one .tar. " +
+                              "Import replaces the device's save with a backup .tar, a doc folder, *.2.dat files, or the " +
+                              "emulator's current save; every file is checked to be an RR3 save first, and the device's own save " +
+                              "is archived in backups\\save_editor before it is replaced. The game is closed while copying."));
+            p.AddRow(false, 12, save);
+
+            var danger = new Card("Danger zone", null) { Danger = true };
+            danger.Add(new DangerRow("Undo setup",
+                "Puts the device's original APK, hosts file and res.zip back (copies are in backups\\phone_<serial>). Progress is kept.",
+                new UiButton("Undo setup", G.Undo, BtnKind.DangerOutline, false))).Controls[0].Click += delegate
+                {
+                    var serial = SelectedPhone(); if (serial == null) return;
+                    if (MessageBox.Show(this, "Put the original game APK, hosts file and res.zip back on " + serial + "?\n\n" +
+                        "The device can't reach this server until you press Set up phone again. Your progress is kept.",
+                        "RETR0 Server", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                        PhoneCommand("undo", "Undo phone setup");
+                };
+            p.AddRow(false, 12, danger);
+            return p;
+        }
+
+        sealed class PhoneItem
+        {
+            public string Serial, Model;
+            public override string ToString() { return Model + "  ·  " + Serial; }
+        }
+
+        void LoadPhones()
+        {
+            phoneState.Text = "Looking for devices…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var list = new List<PhoneItem>();
+                string s = RunCapture("adb", "devices -l", 8000);
+                if (s != null)
+                    foreach (var raw in s.Split('\n'))
+                    {
+                        var line = raw.Trim();
+                        var m = Regex.Match(line, @"^(\S+)\s+device\b(.*)$");
+                        if (!m.Success || m.Groups[1].Value.StartsWith("emulator-")) continue;
+                        var mm = Regex.Match(m.Groups[2].Value, @"model:(\S+)");
+                        list.Add(new PhoneItem { Serial = m.Groups[1].Value, Model = mm.Success ? mm.Groups[1].Value.Replace('_', ' ') : "device" });
+                    }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        string keep = SelectedPhoneQuiet();
+                        cboPhone.Items.Clear();
+                        foreach (var d in list) cboPhone.Items.Add(d);
+                        foreach (PhoneItem d in cboPhone.Items) if (d.Serial == keep) cboPhone.SelectedItem = d;
+                        if (cboPhone.SelectedIndex < 0 && cboPhone.Items.Count > 0) cboPhone.SelectedIndex = 0;
+                        phoneState.Text = s == null ? "adb did not answer. Is the Android SDK platform-tools adb on PATH?"
+                            : list.Count == 0 ? "No phone or tablet found. Plug it in with USB, allow USB debugging on it, then press Refresh."
+                            : list.Count + (list.Count == 1 ? " device" : " devices") + " on USB. Press Check phone to see what is set up.";
+                    });
+                }
+                catch { }
+            });
+        }
+
+        string SelectedPhoneQuiet() { var d = cboPhone.SelectedItem as PhoneItem; return d == null ? null : d.Serial; }
+
+        string SelectedPhone()
+        {
+            var s = SelectedPhoneQuiet();
+            if (s == null) Feed("No device chosen: plug one in and press Refresh", FeedKind.Bad);
+            return s;
+        }
+
+        void PhoneSaveImport(string from, string label)
+        {
+            var serial = SelectedPhone(); if (serial == null) return;
+            if (MessageBox.Show(this, "Replace the save on " + serial + " with the save from " + label + "?\n\n" +
+                "The device's current save is archived first (backups\\save_editor), so it can be imported back.",
+                "RETR0 Server", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            RunScript("phone.cmd", "save-import -From " + Q(from) + " -Serial " + serial, "Import save to phone");
+        }
+
+        void PhoneCommand(string cmd, string title)
+        {
+            var serial = SelectedPhone(); if (serial == null) return;
+            RunScript("phone.cmd", cmd + " -Serial " + serial, title);
+        }
+
+        void ApplyMpResults()
+        {   // inherited by retr0_server.cmd when the panel starts the server (read by the sync service)
+            Environment.SetEnvironmentVariable("RETR0_MP_FINISH_REPLY", chkMpResults.Checked ? "1" : "0");   // service default is on
+        }
+
+        static string JStr(string line, string key)
+        {
+            int i = line.IndexOf("\"" + key + "\": \"");
+            if (i < 0) return null;
+            i += key.Length + 5;
+            int j = line.IndexOf('"', i);
+            return j < 0 ? null : line.Substring(i, j - i);
+        }
+
+        static byte[] Hex(string h)
+        {
+            if (h == null) return new byte[0];
+            var b = new byte[h.Length / 2];
+            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(h.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        void LoadMp()
+        {
+            string path = Path.Combine(root, "runtime", "mp_udp.jsonl");
+            var lines = new List<string>();
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    long start = Math.Max(0, fs.Length - 1500000);
+                    fs.Seek(start, SeekOrigin.Begin);
+                    using (var rd = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        if (start > 0) rd.ReadLine();
+                        string l; while ((l = rd.ReadLine()) != null) lines.Add(l);
+                    }
+                }
+            }
+            catch { }
+            var names = new Dictionary<string, string>();
+            var seen = new Dictionary<string, DateTime>();
+            var count = new Dictionary<string, int>();
+            var where = new Dictionary<string, string>();
+            var ev = new List<string[]>();
+            DateTime now = DateTime.Now;
+            foreach (var l in lines)
+            {
+                string dir = JStr(l, "dir"), peer = JStr(l, "peer"), time = JStr(l, "time");
+                if (dir == null || peer == null || time == null) continue;
+                var pkt = Hex(JStr(l, "hex"));
+                string ts = time.Replace("T", " ");
+                if (dir == "note") { ev.Add(new[] { ts, Encoding.UTF8.GetString(pkt) }); continue; }
+                if (!dir.EndsWith("in")) continue;
+                string ip = peer.Substring(0, peer.LastIndexOf(':'));
+                DateTime t; if (!DateTime.TryParse(ts, out t)) continue;
+                seen[ip] = t; count[ip] = (count.ContainsKey(ip) ? count[ip] : 0) + 1;
+                where[ip] = dir[0] == 'm' ? "master (60000)" : dir[0] == 'g' ? "game (60001)" : "lobby (60002)";
+                if (pkt.Length > 11 && pkt[0] == 3)
+                {
+                    byte typ = pkt[10];
+                    if (typ == 0x13 && pkt.Length > 12 && pkt.Length >= 12 + pkt[11])
+                        names[ip] = Encoding.UTF8.GetString(pkt, 12, pkt[11]);
+                    else if (typ == 0x24 && dir == "rin")
+                        ev.Add(new[] { ts, (names.ContainsKey(ip) ? names[ip] : ip) + " joined the lobby" });
+                    else if (typ == 0x0e && dir == "rin")
+                        ev.Add(new[] { ts, (names.ContainsKey(ip) ? names[ip] : ip) + " finished the race" });
+                }
+                else if (pkt.Length == 9 && pkt[0] == 2 && dir == "rin")
+                    ev.Add(new[] { ts, (names.ContainsKey(ip) ? names[ip] : ip) + " left the lobby" });
+            }
+            lvMpPlayers.BeginUpdate();
+            lvMpPlayers.Items.Clear();
+            foreach (var ip in seen.Keys.Where(k => (now - seen[k]).TotalMinutes < 2).OrderBy(k => k))
+            {
+                var it = new ListViewItem(names.ContainsKey(ip) ? names[ip] : "(no name yet)");
+                it.SubItems.Add(ip == "127.0.0.1" ? "Emulator (127.0.0.1)" : ip);
+                it.SubItems.Add(where[ip]);
+                it.SubItems.Add(seen[ip].ToString("HH:mm:ss"));
+                it.SubItems.Add(count[ip].ToString());
+                lvMpPlayers.Items.Add(it);
+            }
+            if (lvMpPlayers.Items.Count == 0) lvMpPlayers.Items.Add(new ListViewItem("(nobody connected in the last 2 minutes)"));
+            lvMpPlayers.EndUpdate();
+            lvMpEvents.BeginUpdate();
+            lvMpEvents.Items.Clear();
+            for (int i = ev.Count - 1, n = 0; i >= 0 && n < 200; i--, n++)
+            {
+                var it = new ListViewItem(ev[i][0]);
+                it.SubItems.Add(ev[i][1]);
+                lvMpEvents.Items.Add(it);
+            }
+            if (lvMpEvents.Items.Count == 0) lvMpEvents.Items.Add(new ListViewItem("(no lobby activity in the recent log)"));
+            lvMpEvents.EndUpdate();
         }
 
         string SyncArg() { return (chkSync.Checked ? " -WithSync" : "") + (chkLan.Checked ? " -Lan" : ""); }
@@ -1412,7 +1825,36 @@ namespace Retr0
         Page GiftsPage()
         {
             var p = new Page();
-            p.AddRow(false, 12, new PageTitle("Gifts", "The game picks gifts up when it starts · gifts currently go to every connected game"));
+            p.AddRow(false, 12, new PageTitle("Gifts", "The game picks gifts up when it starts · send to one player, or to everyone"));
+
+            var to = new Card("Send to", "applies to both gift types below");
+            var tf = to.Add(Flow());
+            cboTarget.Width = Ui.P(360);
+            var toBox = new FieldBox("Player", cboTarget, Ui.P(360));
+            tf.Controls.Add(toBox);
+            txtTargetName.BorderStyle = BorderStyle.FixedSingle; txtTargetName.Font = Ui.Body;
+            tf.Controls.Add(new FieldBox("...or username", txtTargetName, Ui.P(170)));
+            var rp = Btn(tf, "Refresh players", G.Restart, BtnKind.Chip, delegate { LoadGifts(); });
+            rp.Margin = new Padding(0, Math.Max(0, toBox.Height - rp.Height), Ui.P(8), Ui.P(8));
+            to.Add(new Hint("A player is one game on one device. Their name appears once they set it with Settings > " +
+                            "Enter Racing Code (\"NAME yourname\"); until then they show as the device model and address. " +
+                            "Everyone = one copy for each player listed below."));
+            lvPlayers.Columns.Add("Player", Ui.P(170));
+            lvPlayers.Columns.Add("Device", Ui.P(190));
+            lvPlayers.Columns.Add("Address", Ui.P(120));
+            lvPlayers.Columns.Add("Last seen", Ui.P(130));
+            lvPlayers.Columns.Add("Waiting gifts", Ui.P(96), HorizontalAlignment.Right);
+            lvPlayers.Height = Ui.P(26) * 4 + Ui.P(14);
+            lvPlayers.DoubleClick += delegate
+            {
+                if (lvPlayers.SelectedItems.Count == 0) return;
+                string key = (string)lvPlayers.SelectedItems[0].Tag;
+                foreach (var o in cboTarget.Items)
+                    if (((TargetItem)o).Query == "&to=" + key) { cboTarget.SelectedItem = o; txtTargetName.Text = ""; }
+            };
+            var pc = new Card("Players", "double-click a player to send to them");
+            pc.Add(lvPlayers);
+            p.AddRow(false, 6, to, 6, pc);
 
             var cat = new Card("Catalogue gift", "store catalogue amounts only");
             var f = cat.Add(Flow());
@@ -1431,13 +1873,17 @@ namespace Retr0
             AddField(cf, "M$", numMDollars, 100000000);
             txtCars.BorderStyle = BorderStyle.FixedSingle; txtCars.Font = Ui.Body;
             txtMessage.BorderStyle = BorderStyle.FixedSingle; txtMessage.Font = Ui.Body;
-            cf.Controls.Add(new FieldBox("Car ids", txtCars, Ui.P(90)));
+            var carBox = new FieldBox("Car ids", txtCars, Ui.P(90));
+            cf.Controls.Add(carBox);
+            var pick = Btn(cf, "Choose cars...", G.Edit, BtnKind.Normal, delegate { ChooseCars(); });
+            pick.Margin = new Padding(0, Math.Max(0, carBox.Height - pick.Height), Ui.P(10), Ui.P(8));
             var msgBox = new FieldBox("Message", txtMessage, Ui.P(170));
             cf.Controls.Add(msgBox);
             var sendCustom = Btn(cf, "Send custom gift", G.Send, BtnKind.Primary, delegate { SendCustomGift(); });
             sendCustom.Margin = new Padding(0, Math.Max(0, msgBox.Height - sendCustom.Height), Ui.P(8), Ui.P(8));
-            custom.Add(new Hint("Credited at once with a RETR0 popup the next time the game starts. Car ids are the game's car " +
-                                "numbers (e.g. 383 = Audi e-tron FE06), several separated by commas. Leave a box at 0 to skip it."));
+            custom.Add(new Hint("Credited at once with a RETR0 popup the next time the game starts. Choose cars... lists every " +
+                                "car in your game (built from the game's own car files); or type car ids separated by commas. " +
+                                "Leave a box at 0 to skip it."));
             p.AddRow(false, 5, cat, 7, custom);
 
             giftsCard = new Card("Gifts", "");
@@ -1462,11 +1908,2117 @@ namespace Retr0
             return p;
         }
 
+        // ------------------------------------------------------------------ save editor
+        // Everything is done by tools\save_editor\retr0_save_tool.py (one JSON object per command); this page only
+        // collects input and shows the result. The tool edits copies in runtime\save_editor\work and archives the
+        // device's saves in backups\save_editor before every push.
+        readonly NumericUpDown numFame = new NumericUpDown(), numSeGold = new NumericUpDown(), numSeRs = new NumericUpDown(),
+                               numSeMs = new NumericUpDown(), numDrive = new NumericUpDown(),
+                               numLevel = new NumericUpDown(), numXp = new NumericUpDown();
+        // Player level thresholds (XP needed to reach level L = LevelXp[L-1]); same table as retr0_save_editor.py (SV-30)
+        static readonly int[] LevelXp = { 920, 1920, 3120, 4620, 6620, 9220, 12420, 16220, 20620, 25640, 30960, 36580, 42520,
+            48800, 55440, 62460, 69900, 77780, 86120, 94960, 104320, 114240, 124740, 135860, 147640, 160120, 173340, 187340,
+            201760, 216974 };
+        static int LevelStart(int l) { return l <= 0 ? 0 : LevelXp[Math.Min(l, LevelXp.Length) - 1]; }
+        readonly TextBox txtFieldFilter = new TextBox();
+        readonly ThemedList lvFields = new ThemedList();
+        StateLine seState; Hint seDetail; Card seFieldsCard;
+        bool saveStatusLoaded, saveLoaded;
+        Dictionary<string, object> saveSummary;
+
+        Page SaveEditorPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Save editor", "Edits copies of the game's save · backs up the device's saves before every push"));
+
+            var load = new Card("Save", "runtime\\save_editor\\work");
+            seState = load.Add(new StateLine());
+            seDetail = load.Add(new Hint("No save loaded yet."));
+            var f = load.Add(Flow());
+            Btn(f, "Pull from emulator", G.Down, BtnKind.Primary, delegate { SaveTool("pull", "Pull save from emulator", false, delegate { LoadSaveFields(); }); });
+            Btn(f, "Import file...", G.OpenFile, BtnKind.Normal, delegate { ImportSaveFile(); });
+            Btn(f, "Import folder...", G.OpenFolder, BtnKind.Normal, delegate { ImportSaveFolder(); });
+            Btn(f, "Revert edits", G.Undo, BtnKind.Normal, delegate
+            {
+                if (Ask("Throw away the edits and reload the last imported save?")) SaveTool("revert", "Revert save edits");
+            });
+            Btn(f, "Open folder", G.OpenFolder, BtnKind.Chip, delegate
+            {
+                var d = Path.Combine(root, @"runtime\save_editor"); Directory.CreateDirectory(d); Explore(d);
+            });
+            load.Add(new Hint("Import takes a character.2.dat (or .bak), a folder with the game's doc\\ files, a backup .tar, " +
+                              "the game's TempSaveGame.dat, or a cloud save from runtime\\sync_data\\cloudsave. The original is kept " +
+                              "in runtime\\save_editor\\imports."));
+
+            var quick = new Card("Quick edit", "character.2.dat");
+            var qf = quick.Add(Flow());
+            AddSaveField(qf, "Player level", numLevel, LevelXp.Length - 1);
+            AddSaveField(qf, "XP", numXp, 2000000000);
+            numLevel.ValueChanged += delegate
+            {
+                // keep XP inside the chosen level's band (start of the level when it was outside)
+                int l = (int)numLevel.Value; long xp = (long)numXp.Value;
+                if (xp < LevelStart(l) || xp >= LevelStart(l + 1)) SetNum(numXp, LevelStart(l));
+            };
+            AddSaveField(qf, "Fame Points", numFame, 2000000000);
+            AddSaveField(qf, "Gold", numSeGold, 2000000000);
+            AddSaveField(qf, "R$", numSeRs, 2000000000);
+            AddSaveField(qf, "M$", numSeMs, 2000000000);
+            AddSaveField(qf, "Drive points", numDrive, 1000);
+            var apply = Btn(qf, "Save changes", G.Check, BtnKind.Primary, delegate { SaveQuickEdits(); });
+            apply.Margin = new Padding(0, Ui.P(20), Ui.P(8), Ui.P(8));
+            quick.Add(new Hint("Player level and XP are saved together. XP needed: level 1 = 920, 2 = 1,920, 3 = 3,120, " +
+                               "4 = 4,620, 5 = 6,620, 6 = 9,220 (up to level 29). Fame Points is only the Profile's lifetime total. " +
+                               "Currency changes keep the wallet totals consistent. Changes go to the work copy only: press Push to emulator to use them."));
+            p.AddRow(false, 5, load, 7, quick);
+
+            var push = new Card("Use the edited save", null);
+            var pf = push.Add(Flow());
+            Btn(pf, "Push to emulator", G.Send, BtnKind.Go, delegate { PushSave(); }, true);
+            Btn(pf, "Export...", G.Copy, BtnKind.Normal, delegate { ExportSave(); }, true);
+            push.Add(new Hint("Push stops the game, saves the emulator's current saves to backups\\save_editor, then copies the " +
+                              "edited files into the game's doc\\ folder and its .depot backups. Start the game again afterwards."));
+            p.AddRow(false, 12, push);
+            p.AddRow(false, 12, CloudSavesCard());
+
+            seFieldsCard = new Card("All values", "search, then double-click a value to change it");
+            var sf = seFieldsCard.Add(Flow());
+            txtFieldFilter.BorderStyle = BorderStyle.FixedSingle; txtFieldFilter.Font = Ui.Body; txtFieldFilter.Width = Ui.P(260);
+            txtFieldFilter.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; LoadSaveFields(); } };
+            var findBox = new FieldBox("Name contains (e.g. m_CurrencyWallet, m_garage, bestLap, Quest)", txtFieldFilter, Ui.P(360));
+            sf.Controls.Add(findBox);
+            var search = Btn(sf, "Search", G.Info, BtnKind.Normal, delegate { LoadSaveFields(); });
+            search.Margin = new Padding(0, Math.Max(0, findBox.Height - search.Height), Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "Name", "Value", "Type", "Inside", "Address" })
+                lvFields.Columns.Add(c, c == "Name" ? Ui.P(330) : c == "Inside" ? Ui.P(230) : c == "Value" ? Ui.P(140) : Ui.P(110));
+            lvFields.DoubleClick += delegate { EditSelectedField(); };
+            seFieldsCard.Add(lvFields); seFieldsCard.FillRow = lvFields; seFieldsCard.FillMin = Ui.P(170);
+            seFieldsCard.Add(new Hint("Protected values (type \"protected\") are decoded and re-encoded for you. Links to other " +
+                                      "tables, text and raw data are read-only. Up to 400 results per search."));
+            p.AddRow(true, 12, seFieldsCard);
+            return p;
+        }
+
+        // ------------------------------------------------------------------ cloud saves (run 57)
+        // Backups made with the game's Settings > Cloud Save > Backup To Cloud, kept by the sync service per player
+        // (one game on one device). /retr0/admin/cloud_saves lists them; /retr0/admin/cloud_save copies one to another
+        // player (that player's Restore To Device then gives it), picks which one a player restores, or deletes one
+        // (the bytes move to runtime\sync_data\cloudsave_deleted).
+        readonly ThemedList lvCloud = new ThemedList();
+        readonly ThemedCombo cboCloudTo = new ThemedCombo();
+        Card cloudCard;
+
+        Card CloudSavesCard()
+        {
+            cloudCard = new Card("Cloud saves", "Backup To Cloud in the game · runtime\\sync_data\\cloudsave");
+            var f = cloudCard.Add(Flow());
+            cboCloudTo.Width = Ui.P(230);
+            var toBox = new FieldBox("Copy to player", cboCloudTo, Ui.P(230));
+            f.Controls.Add(toBox);
+            foreach (var b in new[] {
+                Btn(f, "Copy", G.Copy, BtnKind.Primary, delegate { CloudCopy(); }),
+                Btn(f, "Restore this one", G.Check, BtnKind.Normal, delegate { CloudOffer(); }),
+                Btn(f, "Open in editor", G.Edit, BtnKind.Normal, delegate { CloudOpen(); }),
+                Btn(f, "Delete...", G.Delete, BtnKind.Normal, delegate { CloudDelete(); }),
+                Btn(f, "Refresh", G.Restart, BtnKind.Normal, delegate { LoadCloudSaves(); }) })
+                b.Margin = new Padding(0, Math.Max(0, toBox.Height - b.Height), Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "#", "Player", "Device", "Backed up", "Size", "Save", "Restores", "From" })
+                lvCloud.Columns.Add(c, c == "Save" ? Ui.P(300) : c == "Player" || c == "Device" ? Ui.P(130) : c == "Backed up" ? Ui.P(120) : Ui.P(64),
+                                    c == "#" || c == "Size" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvCloud.Height = Ui.P(26) * 6 + Ui.P(14);
+            lvCloud.DoubleClick += delegate { CloudOpen(); };
+            Sortable(lvCloud);
+            cloudCard.Add(lvCloud);
+            cloudCard.Add(new Hint("To move a save to another device: on the first device press Backup To Cloud in the game " +
+                                   "(Settings > Cloud Save), select that backup here, pick the other device's player and press Copy, then " +
+                                   "on the other device open Cloud Save and press Restore To Device. \"Restores\" marks the backup each player gets."));
+            return cloudCard;
+        }
+
+        static string CloudSummary(string s)
+        {
+            // The game's own summary, e.g. "G=747,M=842500,R=3634345,F=25640,E=10" (G gold, M M$, R R$; F and E kept as sent).
+            var names = new Dictionary<string, string> { { "G", "Gold" }, { "M", "M$" }, { "R", "R$" } };
+            return string.Join("  ", s.Split(',').Select(kv =>
+            {
+                var p = kv.Split(new[] { '=' }, 2); long n;
+                if (p.Length == 2 && names.ContainsKey(p[0]) && long.TryParse(p[1], out n)) return names[p[0]] + " " + n.ToString("N0");
+                return kv;
+            }));
+        }
+
+        void LoadCloudSaves()
+        {
+            AdminGet("cloud_saves", (data, err) =>
+            {
+                var d = D(data);
+                var saves = err != null ? new List<Dictionary<string, object>>() : A(Get(d, "saves", null)).Select(o => D(o)).ToList();
+                var players = err != null ? new List<Dictionary<string, object>>() : A(Get(d, "players", null)).Select(o => D(o)).ToList();
+                cloudCard.SetNote(err != null ? "could not load: " + err : saves.Count == 0
+                    ? "no backups yet - press Backup To Cloud in the game (Settings > Cloud Save)" : saves.Count + " backups");
+                long keep = lvCloud.SelectedItems.Count > 0 ? N((Dictionary<string, object>)lvCloud.SelectedItems[0].Tag, "id") : -1;
+                lvCloud.BeginUpdate(); lvCloud.Items.Clear();
+                foreach (var s in saves)
+                {
+                    string who = S(s, "username").Length > 0 ? S(s, "username") : "(no name)";
+                    object from = Get(s, "copied_from", null);
+                    var it = Row(N(s, "id").ToString(), who, S(s, "model"), When(N(s, "at")), (N(s, "size") / 1024) + " KB",
+                                 CloudSummary(S(s, "summary")), Convert.ToBoolean(Get(s, "offered", false)) ? "Yes" : "",
+                                 from == null ? "" : "copy of #" + from);
+                    it.SubItems[0].Tag = N(s, "id"); it.SubItems[3].Tag = N(s, "at"); it.SubItems[4].Tag = N(s, "size");
+                    it.Tag = s;
+                    lvCloud.Items.Add(it);
+                    if (N(s, "id") == keep) it.Selected = true;
+                }
+                lvCloud.EndUpdate();
+                string pick = cboCloudTo.SelectedItem as string;
+                cboCloudTo.Items.Clear();
+                foreach (var pl in players)
+                    cboCloudTo.Items.Add((S(pl, "username").Length > 0 ? S(pl, "username") : "(no name)") + " · " + S(pl, "model") + " · " + S(pl, "key"));
+                if (pick != null && cboCloudTo.Items.Contains(pick)) cboCloudTo.SelectedItem = pick;
+            });
+        }
+
+        Dictionary<string, object> CloudSelected()
+        {
+            if (lvCloud.SelectedItems.Count == 0) { Feed("Select a backup first", FeedKind.Info); return null; }
+            return (Dictionary<string, object>)lvCloud.SelectedItems[0].Tag;
+        }
+
+        bool CloudPost(string query, string what)
+        {
+            try
+            {
+                using (var wc = new WebClient { Encoding = Encoding.UTF8 }) wc.UploadString(AdminBase + "cloud_save?" + query, "");
+                Feed(what, FeedKind.Good);
+                return true;
+            }
+            catch (WebException e)
+            {
+                string why = e.Message;
+                if (e.Response != null)
+                    try { using (var sr = new StreamReader(e.Response.GetResponseStream(), Encoding.UTF8)) { string b = sr.ReadToEnd(); if (b.Length > 0) why = b; } } catch { }
+                else why += "  (is the server running with sync?)";
+                Log("! cloud saves: " + why);
+                MessageBox.Show(this, why, "Cloud saves", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
+            finally { LoadCloudSaves(); }
+        }
+
+        void CloudCopy()
+        {
+            var s = CloudSelected(); if (s == null) return;
+            var to = cboCloudTo.SelectedItem as string;
+            if (to == null) { Feed("Pick the player to copy it to", FeedKind.Info); return; }
+            string key = to.Substring(to.LastIndexOf(' ') + 1);
+            if (key == S(s, "player")) { Feed("That backup already belongs to this player", FeedKind.Info); return; }
+            CloudPost("action=copy&id=" + N(s, "id") + "&to=" + Uri.EscapeDataString(key),
+                      "Copied backup #" + N(s, "id") + " to " + to.Split('·')[0].Trim() + " - press Restore To Device in that game");
+        }
+
+        void CloudOffer()
+        {
+            var s = CloudSelected(); if (s == null) return;
+            CloudPost("action=offer&id=" + N(s, "id"), "Backup #" + N(s, "id") + " is now the one Restore To Device gives");
+        }
+
+        void CloudOpen()
+        {
+            var s = CloudSelected(); if (s == null) return;
+            if (!File.Exists(S(s, "file"))) { Feed("The backup file is missing", FeedKind.Bad); return; }
+            SaveTool("import " + Q(S(s, "file")), "Import cloud save #" + N(s, "id"), false, delegate { LoadSaveFields(); });
+        }
+
+        void CloudDelete()
+        {
+            var s = CloudSelected(); if (s == null) return;
+            if (!Ask("Remove backup #" + N(s, "id") + " (" + S(s, "username") + ", " + When(N(s, "at")) + ")?\n\n" +
+                     "The file is moved to runtime\\sync_data\\cloudsave_deleted, not erased.")) return;
+            CloudPost("action=delete&id=" + N(s, "id"), "Removed backup #" + N(s, "id"));
+        }
+
+        static void AddSaveField(FlowLayoutPanel f, string label, NumericUpDown n, int max)
+        {
+            n.Maximum = max; n.Minimum = 0; n.ThousandsSeparator = true; n.Font = Ui.Body; n.BorderStyle = BorderStyle.FixedSingle;
+            n.Increment = max > 1000 ? 100 : 1;
+            f.Controls.Add(new FieldBox(label, n, Ui.P(max > 1000 ? 124 : 92)));
+        }
+
+        bool Ask(string text)
+        {
+            return MessageBox.Show(this, text, "Save editor", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
+        static string Q(string s) { return "\"" + s.Replace("\"", "") + "\""; }
+
+        // Runs the save tool on a worker thread and hands its JSON back on the UI thread.
+        void SaveTool(string args, string title, bool quiet = false, Action<Dictionary<string, object>> then = null)
+        {
+            RunJsonTool(@"tools\save_editor\retr0_save_tool.py", args, title, quiet, r => { ShowSaveResult(r, title, quiet); if (then != null) then(r); });
+        }
+
+        // Runs one of the package's Python tools that print a single JSON object ({"ok": true, ...}) on a worker
+        // thread, and hands the object back on the UI thread. One command per tool at a time.
+        readonly HashSet<string> busyTools = new HashSet<string>();
+
+        void RunJsonTool(string relTool, string args, string title, bool quiet, Action<Dictionary<string, object>> done)
+        {
+            if (busyTools.Contains(relTool)) { Log("! still busy with the previous command (" + Path.GetFileName(relTool) + ")"); return; }
+            string py = Path.Combine(root, @"python\Scripts\python.exe");
+            string tool = Path.Combine(root, relTool);
+            if (!File.Exists(py) || !File.Exists(tool)) { Log("! not installed: " + tool); return; }
+            busyTools.Add(relTool);
+            if (!quiet) { Log(""); Log("> " + title + "   [" + DateTime.Now.ToString("HH:mm:ss") + "]"); }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string json = null, err = null;
+                try
+                {
+                    var psi = new ProcessStartInfo(py, "-I " + Q(tool) + " --root " + Q(root) + " " + args)
+                    {
+                        WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+                        RedirectStandardOutput = true, RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+                    };
+                    using (var proc = Process.Start(psi))
+                    {
+                        var errTask = proc.StandardError.ReadToEndAsync();
+                        json = proc.StandardOutput.ReadToEnd();
+                        if (!proc.WaitForExit(300000)) { try { proc.Kill(); } catch { } err = "timed out"; }
+                        string e2 = errTask.Result;
+                        if (e2.Trim().Length > 0 && err == null && json.Trim().Length == 0) err = e2.Trim();
+                    }
+                }
+                catch (Exception e) { err = e.Message; }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        busyTools.Remove(relTool);
+                        Dictionary<string, object> r = null;
+                        try { if (err == null) r = (Dictionary<string, object>)new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json.Trim()); }
+                        catch { err = "unexpected output: " + json; }
+                        if (r == null || !(r.ContainsKey("ok") && (bool)r["ok"]))
+                        {
+                            string msg = err ?? (r != null && r.ContainsKey("error") ? Convert.ToString(r["error"]) : "failed");
+                            Log("! " + title + ": " + msg);
+                            if (!quiet) { Feed(title + " failed", FeedKind.Bad); MessageBox.Show(this, msg, title, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                            return;
+                        }
+                        if (!quiet) { Log("< " + title + " done"); Feed(title + " done", FeedKind.Good); }
+                        if (done != null) done(r);
+                    });
+                }
+                catch { busyTools.Remove(relTool); }
+            });
+        }
+
+        static long L(Dictionary<string, object> d, string k)
+        {
+            return d != null && d.ContainsKey(k) && d[k] != null ? Convert.ToInt64(d[k]) : 0;
+        }
+
+        void ShowSaveResult(Dictionary<string, object> r, string title, bool quiet)
+        {
+            if (r.ContainsKey("device_backup")) Log("  device saves backed up to " + r["device_backup"]);
+            if (r.ContainsKey("pushed")) Log("  pushed: " + string.Join(", ", ((object[])r["pushed"]).Select(o => o.ToString())));
+            if (r.ContainsKey("export_dir")) Log("  exported to " + r["export_dir"]);
+            if (r.ContainsKey("imported")) Log("  imported: " + string.Join(", ", ((object[])r["imported"]).Select(o => o.ToString())));
+            if (r.ContainsKey("pulled")) Log("  pulled: " + string.Join(", ", ((object[])r["pulled"]).Select(o => o.ToString())));
+            if (r.ContainsKey("loaded"))
+            {
+                saveLoaded = (bool)r["loaded"];
+                if (!saveLoaded)
+                {
+                    seState.Set(Theme.T.Dim, "No save loaded", "pull from the emulator or import a file");
+                    seDetail.Text = "Nothing loaded yet.";
+                }
+                else
+                {
+                    var s = (Dictionary<string, object>)r["summary"]; saveSummary = s;
+                    var gold = (Dictionary<string, object>)s["gold"]; var rs = (Dictionary<string, object>)s["rdollars"];
+                    var ms = (Dictionary<string, object>)s["mdollars"];
+                    int changes = ((object[])r["changes"]).Length;
+                    seState.Set(changes > 0 ? Theme.T.Warn : Theme.T.Ok, "Loaded", Convert.ToString(r["source"]) +
+                                (changes > 0 ? " · " + changes + " unsaved-to-device edit" + (changes == 1 ? "" : "s") : ""));
+                    seDetail.Text = "Player level " + L(s, "driver_level") + " · XP " + L(s, "driver_xp").ToString("N0") +
+                                    (s.ContainsKey("next_level_xp") ? " / " + L(s, "next_level_xp").ToString("N0") : "") +
+                                    " · Fame Points " + L(s, "fame").ToString("N0") + " · Gold " + L(gold, "Balance").ToString("N0") +
+                                    " · R$ " + L(rs, "Balance").ToString("N0") + " · M$ " + L(ms, "Balance").ToString("N0") +
+                                    (s.ContainsKey("drive_points") ? " · Drive points " + L(s, "drive_points") + "/" + L(s, "drive_points_max") : "") +
+                                    "\nFiles: " + string.Join(", ", ((object[])r["files"]).Select(o => o.ToString()));
+                    SetNum(numLevel, L(s, "driver_level")); SetNum(numXp, L(s, "driver_xp"));
+                    SetNum(numFame, L(s, "fame")); SetNum(numSeGold, L(gold, "Balance")); SetNum(numSeRs, L(rs, "Balance"));
+                    SetNum(numSeMs, L(ms, "Balance")); SetNum(numDrive, L(s, "drive_points"));
+                }
+                seDetail.Parent.PerformLayout(); seDetail.Parent.Invalidate();
+                pages["se"].PerformLayout();
+            }
+        }
+
+        static void SetNum(NumericUpDown n, long v) { n.Value = Math.Max(n.Minimum, Math.Min(n.Maximum, v)); }
+
+        void ImportSaveFile()
+        {
+            using (var d = new OpenFileDialog
+            {
+                Title = "Import an RR3 save", CheckFileExists = true,
+                Filter = "RR3 saves (*.dat;*.bak;*.tar)|*.dat;*.bak;*.tar|All files (*.*)|*.*"
+            })
+            {
+                if (d.ShowDialog(this) == DialogResult.OK) SaveTool("import " + Q(d.FileName), "Import save", false, delegate { LoadSaveFields(); });
+            }
+        }
+
+        void ImportSaveFolder()
+        {
+            using (var d = new FolderBrowserDialog { Description = "Folder that holds the save (character.2.dat, or a doc folder)" })
+            {
+                if (d.ShowDialog(this) == DialogResult.OK) SaveTool("import " + Q(d.SelectedPath), "Import save folder", false, delegate { LoadSaveFields(); });
+            }
+        }
+
+        void SaveQuickEdits()
+        {
+            if (!saveLoaded || saveSummary == null) { MessageBox.Show(this, "Load a save first (Pull from emulator or Import).", "Save editor"); return; }
+            var s = saveSummary;
+            var edits = new List<string>(); var parts = new List<string>();
+            Action<string, string, NumericUpDown, long> add = (key, label, n, old) =>
+            {
+                if ((long)n.Value != old) { edits.Add(key + "=" + (long)n.Value); parts.Add(label + " " + old.ToString("N0") + " -> " + ((long)n.Value).ToString("N0")); }
+            };
+            bool levelChanged = (long)numLevel.Value != L(s, "driver_level") || (long)numXp.Value != L(s, "driver_xp");
+            if (levelChanged)
+            {
+                int lv = (int)numLevel.Value; long xp = (long)numXp.Value;
+                if (xp < LevelStart(lv) || xp >= LevelStart(lv + 1))
+                {
+                    MessageBox.Show(this, "Level " + lv + " needs XP from " + LevelStart(lv).ToString("N0") + " to " +
+                                    (LevelStart(lv + 1) - 1).ToString("N0") + ".", "Save editor");
+                    return;
+                }
+                edits.Add("level=" + lv); edits.Add("xp=" + xp);
+                parts.Add("Player level " + L(s, "driver_level") + " (XP " + L(s, "driver_xp").ToString("N0") + ") -> " + lv +
+                          " (XP " + xp.ToString("N0") + ")");
+            }
+            add("fame", "Fame Points", numFame, L(s, "fame"));
+            add("gold", "Gold", numSeGold, L((Dictionary<string, object>)s["gold"], "Balance"));
+            add("rdollars", "R$", numSeRs, L((Dictionary<string, object>)s["rdollars"], "Balance"));
+            add("mdollars", "M$", numSeMs, L((Dictionary<string, object>)s["mdollars"], "Balance"));
+            if (s.ContainsKey("drive_points")) add("drive_points", "Drive points", numDrive, L(s, "drive_points"));
+            if (edits.Count == 0) { MessageBox.Show(this, "Nothing changed.", "Save editor"); return; }
+            if (Ask("Change the work copy?\n\n" + string.Join("\n", parts)))
+                SaveTool("set " + string.Join(" ", edits), "Save edits");
+        }
+
+        void PushSave()
+        {
+            if (!saveLoaded) { MessageBox.Show(this, "Load a save first.", "Save editor"); return; }
+            if (Ask("Push the edited save to the emulator?\n\nThe game is stopped, its current saves are backed up to " +
+                    "backups\\save_editor, then the edited files replace them."))
+                SaveTool("push", "Push save to emulator");
+        }
+
+        void ExportSave()
+        {
+            if (!saveLoaded) { MessageBox.Show(this, "Load a save first.", "Save editor"); return; }
+            using (var d = new FolderBrowserDialog { Description = "Empty folder to export the edited save files into" })
+            {
+                if (d.ShowDialog(this) == DialogResult.OK) SaveTool("export " + Q(d.SelectedPath), "Export save");
+            }
+        }
+
+        void LoadSaveFields()
+        {
+            if (!saveLoaded) return;
+            string filter = txtFieldFilter.Text.Trim();
+            SaveTool("fields " + Q(filter), "Search values", true, r =>
+            {
+                lvFields.BeginUpdate();
+                lvFields.Items.Clear();
+                foreach (Dictionary<string, object> row in (object[])r["fields"])
+                {
+                    bool prot = (bool)row["protected"];
+                    bool editable = row.ContainsKey("editable") && (bool)row["editable"];
+                    string val = row.ContainsKey("value") && row["value"] != null ? Convert.ToString(row["value"], System.Globalization.CultureInfo.InvariantCulture) : "?";
+                    var it = new ListViewItem(Convert.ToString(row["name"]));
+                    it.SubItems.Add(val);
+                    it.SubItems.Add((prot ? "protected " : "") + Convert.ToString(row["kind"]) + (editable ? "" : " (read-only)"));
+                    it.SubItems.Add(Convert.ToString(row["table"]));
+                    it.SubItems.Add(Convert.ToString(row["addr"]));
+                    it.Tag = row;
+                    if (!editable) it.ForeColor = Theme.T.Mut;
+                    lvFields.Items.Add(it);
+                }
+                lvFields.EndUpdate();
+                seFieldsCard.SetNote(Convert.ToInt64(r["count"]) + " values" + (filter.Length > 0 ? " matching \"" + filter + "\"" : ""));
+            });
+        }
+
+        void EditSelectedField()
+        {
+            if (lvFields.SelectedItems.Count == 0) return;
+            var row = (Dictionary<string, object>)lvFields.SelectedItems[0].Tag;
+            string name = Convert.ToString(row["name"]);
+            if (!(row.ContainsKey("editable") && (bool)row["editable"]))
+            {
+                MessageBox.Show(this, name + " is read-only here" + (row.ContainsKey("note") ? " (" + row["note"] + ")" : "") + ".", "Save editor");
+                return;
+            }
+            string kind = Convert.ToString(row["kind"]);
+            string cur = Convert.ToString(row["value"], System.Globalization.CultureInfo.InvariantCulture);
+            string hint = kind == "bool" ? "true or false" : kind == "float" ? "a number (e.g. 0.5)" : "a whole number";
+            string v = Prompt("Change value", name + "\n\nNew value (" + hint + "):", cur);
+            if (v == null || v.Trim() == cur) return;
+            SaveTool("set-field " + Q(Convert.ToString(row["addr"]) + "=" + v.Trim()), "Change " + name, false, delegate { LoadSaveFields(); });
+        }
+
+        string Prompt(string title, string text, string value)
+        {
+            using (var f = new Form
+            {
+                Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Ui.Body,
+                ClientSize = new Size(Ui.P(440), Ui.P(170)), BackColor = Theme.T.Card, ForeColor = Theme.T.Ink
+            })
+            {
+                var l = new Label { Text = text, Location = new Point(Ui.P(14), Ui.P(12)), Size = new Size(Ui.P(412), Ui.P(70)) };
+                var t = new TextBox { Text = value, Location = new Point(Ui.P(14), Ui.P(88)), Width = Ui.P(412),
+                                      BorderStyle = BorderStyle.FixedSingle, BackColor = Theme.T.Input, ForeColor = Theme.T.Ink };
+                var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(Ui.P(246), Ui.P(126)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(Ui.P(340), Ui.P(126)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                f.Controls.AddRange(new Control[] { l, t, ok, cancel });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                return f.ShowDialog(this) == DialogResult.OK ? t.Text : null;
+            }
+        }
+
+        // ------------------------------------------------------------------ weekly time trials
+        // services\local_service\wtt_publish.py does the work (JSON per command); this page picks series, weeks and
+        // cars. Games pick a published schedule up through the asset updates sync (NW-104) on their next start.
+        const string WttTool = @"services\local_service\wtt_publish.py";
+        readonly ThemedList lvWttWeeks = new ThemedList(), lvWttCat = new ThemedList();
+        readonly TextBox txtWttFilter = new TextBox();
+        readonly DateTimePicker dtWttStart = new DateTimePicker();
+        readonly NumericUpDown numWttDays = new NumericUpDown(), numWttFill = new NumericUpDown();
+        readonly ThemedCombo cboWttCar = new ThemedCombo();
+        StateLine wttState; Hint wttDetail; Card wttWeeksCard, wttCatCard;
+        bool wttLoaded, wttAutoSync;
+        readonly Toggle chkWttShuffle = new Toggle("Shuffle", true, Ui.P(32)), chkWttAuto = new Toggle("Top up automatically", false, Ui.P(32));
+        List<Dictionary<string, object>> wttWeeks = new List<Dictionary<string, object>>(), wttCatalogue = new List<Dictionary<string, object>>();
+
+        sealed class CarItem { public int Id; public string Name; public override string ToString() { return Id == 0 ? Name : Name + "  (#" + Id + ")"; } }
+
+        Page TimeTrialPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Time trials", "Weekly Time Trials from the game's own series · games load a new schedule on their next start"));
+
+            var st = new Card("Schedule source", "runtime\\wtt");
+            wttState = st.Add(new StateLine());
+            wttDetail = st.Add(new Hint("Not loaded yet."));
+            var f = st.Add(Flow());
+            Btn(f, "Import from emulator", G.Down, BtnKind.Normal, delegate { WttRun("import-base --from-device", "Import events.dat from emulator", r => WttRefresh(false)); });
+            Btn(f, "Import from folder...", G.OpenFolder, BtnKind.Normal, delegate
+            {
+                using (var d = new FolderBrowserDialog { Description = "The game's files folder (or the folder that holds events.dat.nct)" })
+                    if (d.ShowDialog(this) == DialogResult.OK) WttRun("import-base --from-folder " + Q(d.SelectedPath), "Import events.dat", r => WttRefresh(false));
+            });
+            Btn(f, "Publish", G.Send, BtnKind.Go, delegate
+            {
+                if (Ask2("Publish the schedule?\n\nEvery game that syncs with this server downloads the new schedule on its next " +
+                        "start (about 14 MB; a game may need two or three starts to finish the download).", "Time trials"))
+                    WttRun("publish", "Publish time trials", r => WttRefresh(false));
+            });
+            Btn(f, "Stop publishing", G.Stop, BtnKind.Normal, delegate { WttRun("unpublish", "Stop publishing time trials", r => WttRefresh(false)); });
+            st.Add(new Hint("The schedule is built from your own events.dat (imported once). Publishing gives the listed series new " +
+                            "dates; games that already downloaded a schedule keep it until a new one is published."));
+
+            var fill = new Card("Fill weeks", null);
+            var ff = fill.Add(Flow());
+            numWttFill.Minimum = 1; numWttFill.Maximum = 200; numWttFill.Value = 12; numWttFill.Font = Ui.Body; numWttFill.BorderStyle = BorderStyle.FixedSingle;
+            var fb = new FieldBox("Weeks from this Tuesday", numWttFill, Ui.P(150));
+            ff.Controls.Add(fb);
+            var fillBtn = Btn(ff, "Auto-fill", G.Restart, BtnKind.Normal, delegate
+            {
+                bool shuffle = chkWttShuffle.Checked;
+                if (Ask2("Replace the schedule with " + numWttFill.Value + " back-to-back weeks (" +
+                         (shuffle ? "random series" : "newest series first") + ")?", "Time trials"))
+                    WttRun("rotate --weeks " + (int)numWttFill.Value + (shuffle ? " --shuffle" : ""), "Auto-fill time trials", r => WttRefresh(false));
+            });
+            fillBtn.Margin = new Padding(0, Math.Max(0, fb.Height - fillBtn.Height), Ui.P(8), Ui.P(8));
+            var tf2 = fill.Add(Flow());
+            chkWttShuffle.Margin = new Padding(0, 0, Ui.P(18), Ui.P(4));
+            tf2.Controls.Add(chkWttShuffle);
+            chkWttAuto.Margin = new Padding(0, 0, Ui.P(18), Ui.P(4));
+            tf2.Controls.Add(chkWttAuto);
+            chkWttAuto.CheckedChanged += delegate
+            {
+                if (wttAutoSync) return;
+                WttRun("auto-config --enabled " + (chkWttAuto.Checked ? 1 : 0),
+                       chkWttAuto.Checked ? "Turn on automatic time trials" : "Turn off automatic time trials", r => WttRefresh(true));
+            };
+            tips.SetToolTip(chkWttAuto, "The server adds 12 random weeks and publishes whenever fewer than 4 upcoming weeks are left");
+            fill.Add(new Hint("Shuffle picks random series (each once before any repeats). Top up automatically: the server " +
+                              "checks every 6 hours and, when fewer than 4 upcoming weeks are left, adds 12 random weeks and " +
+                              "publishes. Weeks already published never change."));
+            p.AddRow(false, 7, st, 5, fill);
+
+            wttWeeksCard = new Card("Schedule", "");
+            var wf = wttWeeksCard.Add(Flow());
+            Btn(wf, "Remove selected", G.Delete, BtnKind.Chip, delegate { WttRemoveSelected(); }).Margin = new Padding(0, 0, Ui.P(6), Ui.P(8));
+            Btn(wf, "Clear", G.Clear, BtnKind.Chip, delegate { if (Ask2("Remove every week from the schedule?", "Time trials")) WttSave(new List<Dictionary<string, object>>(), "Clear schedule"); });
+            foreach (var c in new[] { "Week", "Ends", "State", "Series", "Car", "Tracks" })
+                lvWttWeeks.Columns.Add(c, c == "Tracks" ? Ui.P(340) : c == "Car" ? Ui.P(220) : c == "Series" ? Ui.P(70) : Ui.P(110));
+            lvWttWeeks.Height = Ui.P(26) * 7 + Ui.P(14);
+            wttWeeksCard.Add(lvWttWeeks);
+            p.AddRow(false, 12, wttWeeksCard);
+
+            wttCatCard = new Card("Weekly time trials", "pick one, then Add to schedule");
+            var cf = wttCatCard.Add(Flow());
+            txtWttFilter.BorderStyle = BorderStyle.FixedSingle; txtWttFilter.Font = Ui.Body;
+            txtWttFilter.TextChanged += delegate { WttFillCatalogue(); };
+            cf.Controls.Add(new FieldBox("Search car or track", txtWttFilter, Ui.P(220)));
+            dtWttStart.Format = DateTimePickerFormat.Short; dtWttStart.Font = Ui.Body; dtWttStart.Width = Ui.P(130);
+            cf.Controls.Add(new FieldBox("Week starts (UTC)", dtWttStart, Ui.P(130)));
+            numWttDays.Minimum = 1; numWttDays.Maximum = 31; numWttDays.Value = 7; numWttDays.Font = Ui.Body; numWttDays.BorderStyle = BorderStyle.FixedSingle;
+            cf.Controls.Add(new FieldBox("Days", numWttDays, Ui.P(70)));
+            cboWttCar.Width = Ui.P(260);
+            var carBox = new FieldBox("Car (optional override)", cboWttCar, Ui.P(260));
+            cf.Controls.Add(carBox);
+            var add = Btn(cf, "Add to schedule", G.Check, BtnKind.Primary, delegate { WttAddSelected(); });
+            add.Margin = new Padding(0, Math.Max(0, carBox.Height - add.Height), Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "Series", "Car", "Tracks", "Stages", "EA ran it" })
+                lvWttCat.Columns.Add(c, c == "Tracks" ? Ui.P(420) : c == "Car" ? Ui.P(230) : c == "EA ran it" ? Ui.P(110) : Ui.P(70));
+            lvWttCat.DoubleClick += delegate { WttAddSelected(); };
+            wttCatCard.Add(lvWttCat); wttCatCard.FillRow = lvWttCat; wttCatCard.FillMin = Ui.P(170);
+            wttCatCard.Add(new Hint("Each weekly time trial is one car on a set of tracks (its stages). The car override swaps the car " +
+                                    "in every stage; the tracks stay as EA set them. A series can be used once in a schedule."));
+            p.AddRow(true, 12, wttCatCard);
+            dtWttStart.Value = WttThisTuesday();
+            return p;
+        }
+
+        bool Ask2(string text, string title)
+        {
+            return MessageBox.Show(this, text, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
+        static DateTime WttThisTuesday()
+        {
+            var t = DateTime.UtcNow.Date;
+            return t.AddDays(-(((int)t.DayOfWeek - (int)DayOfWeek.Tuesday + 7) % 7));
+        }
+
+        static string UnixDate(long s) { return s <= 0 ? "" : new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(s).ToString("yyyy-MM-dd"); }
+
+        void WttRun(string args, string title, Action<Dictionary<string, object>> then, bool quiet = false)
+        {
+            RunJsonTool(WttTool, args, title, quiet, then);
+        }
+
+        void WttRefresh(bool quiet)
+        {
+            WttRun("status", "Time trial status", r =>
+            {
+                bool hasBase = r.ContainsKey("base") && (bool)r["base"];
+                var ac = r.ContainsKey("auto_config") ? r["auto_config"] as Dictionary<string, object> : null;
+                wttAutoSync = true;
+                chkWttAuto.Checked = ac != null && ac.ContainsKey("enabled") && (bool)ac["enabled"];
+                wttAutoSync = false;
+                var pub = r.ContainsKey("published") ? r["published"] as Dictionary<string, object> : null;
+                wttWeeks = r.ContainsKey("weeks") ? ((object[])r["weeks"]).Cast<Dictionary<string, object>>().ToList() : new List<Dictionary<string, object>>();
+                if (!hasBase) { wttState.Set(Theme.T.Dim, "No events.dat yet", "import it from the emulator or a folder"); wttDetail.Text = "Nothing imported."; }
+                else if (pub == null) { wttState.Set(Theme.T.Warn, "Not published", wttWeeks.Count + " week(s) in the schedule"); wttDetail.Text = "Games keep their current schedule until you publish."; }
+                else
+                {
+                    wttState.Set(Theme.T.Ok, "Published", "version " + Convert.ToString(pub["version"]) + " · " + L(pub, "weeks") + " week(s)");
+                    wttDetail.Text = "List " + Convert.ToString(pub["md5"]) + ". Games download it on their next start.";
+                }
+                wttDetail.Parent.PerformLayout(); wttDetail.Parent.Invalidate();
+                WttFillWeeks();
+                if (hasBase && wttCatalogue.Count == 0)
+                    WttRun("catalogue", "Load time trial catalogue", c =>
+                    {
+                        wttCatalogue = ((object[])c["series"]).Cast<Dictionary<string, object>>().ToList();
+                        WttFillCatalogue(); WttFillCars();
+                    }, true);
+                pages["wt"].PerformLayout();
+            }, quiet);
+        }
+
+        void WttFillWeeks()
+        {
+            lvWttWeeks.BeginUpdate(); lvWttWeeks.Items.Clear();
+            foreach (var w in wttWeeks)
+            {
+                var it = new ListViewItem(UnixDate(L(w, "start")));
+                it.SubItems.Add(UnixDate(L(w, "end")));
+                it.SubItems.Add(Convert.ToString(w["state"]));
+                it.SubItems.Add(Convert.ToString(w["series"]));
+                string car = w.ContainsKey("car") && w["car"] != null && L(w, "car") > 0 ? WttCarName((int)L(w, "car")) + " (override)"
+                    : string.Join(", ", ((object[])w["cars"]).Select(o => o.ToString()));
+                it.SubItems.Add(car);
+                it.SubItems.Add(string.Join(", ", ((object[])w["tracks"]).Select(o => o.ToString())));
+                it.Tag = w;
+                if (Convert.ToString(w["state"]) == "past") it.ForeColor = Theme.T.Mut;
+                lvWttWeeks.Items.Add(it);
+            }
+            lvWttWeeks.EndUpdate();
+            wttWeeksCard.SetNote(wttWeeks.Count + " week(s)");
+        }
+
+        void WttFillCatalogue()
+        {
+            string q = txtWttFilter.Text.Trim().ToLowerInvariant();
+            var used = new HashSet<long>(wttWeeks.Select(w => L(w, "series")));
+            lvWttCat.BeginUpdate(); lvWttCat.Items.Clear();
+            foreach (var c in wttCatalogue)
+            {
+                string cars = string.Join(", ", ((object[])c["cars"]).Cast<Dictionary<string, object>>().Select(x => Convert.ToString(x["name"])));
+                string tracks = string.Join(", ", ((object[])c["tracks"]).Select(o => o.ToString()));
+                if (q.Length > 0 && (cars + " " + tracks + " " + c["series"]).ToLowerInvariant().IndexOf(q, StringComparison.Ordinal) < 0) continue;
+                var it = new ListViewItem(Convert.ToString(c["series"]));
+                it.SubItems.Add(cars.Length > 0 ? cars : "(unknown)");
+                it.SubItems.Add(tracks);
+                it.SubItems.Add(L(c, "tiers").ToString());
+                it.SubItems.Add(UnixDate(L(c, "original_start")));
+                it.Tag = c;
+                if (used.Contains(L(c, "series"))) it.ForeColor = Theme.T.Mut;
+                lvWttCat.Items.Add(it);
+            }
+            lvWttCat.EndUpdate();
+            wttCatCard.SetNote(lvWttCat.Items.Count + " of " + wttCatalogue.Count + " shown");
+        }
+
+        void WttFillCars()
+        {
+            cboWttCar.BeginUpdate(); cboWttCar.Items.Clear();
+            cboWttCar.Items.Add(new CarItem { Id = 0, Name = "(the series' own car)" });
+            try
+            {
+                var doc = (Dictionary<string, object>)new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(CarsPath));
+                foreach (Dictionary<string, object> c in (object[])doc["cars"])
+                    cboWttCar.Items.Add(new CarItem { Id = Convert.ToInt32(c["id"]), Name = Convert.ToString(c["name"]) });
+            }
+            catch { }
+            cboWttCar.SelectedIndex = 0;
+            cboWttCar.EndUpdate();
+        }
+
+        string WttCarName(int id)
+        {
+            foreach (var o in cboWttCar.Items) if (((CarItem)o).Id == id) return ((CarItem)o).Name;
+            return "car #" + id;
+        }
+
+        static Dictionary<string, object> WttWeek(long series, long start, long days, long car)
+        {
+            var d = new Dictionary<string, object> { { "series", series }, { "start", start }, { "days", days } };
+            if (car > 0) d["car"] = car;
+            return d;
+        }
+
+        List<Dictionary<string, object>> WttCurrent()
+        {
+            return wttWeeks.Select(w => WttWeek(L(w, "series"), L(w, "start"), w.ContainsKey("days") ? L(w, "days") : 7,
+                                                 w.ContainsKey("car") && w["car"] != null ? L(w, "car") : 0)).ToList();
+        }
+
+        void WttAddSelected()
+        {
+            if (lvWttCat.SelectedItems.Count == 0) { MessageBox.Show(this, "Select a time trial in the list first.", "Time trials"); return; }
+            var c = (Dictionary<string, object>)lvWttCat.SelectedItems[0].Tag;
+            long series = L(c, "series");
+            var weeks = WttCurrent();
+            if (weeks.Any(w => L(w, "series") == series)) { MessageBox.Show(this, "Series " + series + " is already in the schedule.", "Time trials"); return; }
+            long start = (long)(DateTime.SpecifyKind(dtWttStart.Value.Date, DateTimeKind.Utc) - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            var car = cboWttCar.SelectedItem as CarItem;
+            weeks.Add(WttWeek(series, start, (long)numWttDays.Value, car == null ? 0 : car.Id));
+            WttSave(weeks, "Add time trial " + series);
+            dtWttStart.Value = dtWttStart.Value.AddDays((double)numWttDays.Value);     // next free week, ready for the next pick
+        }
+
+        void WttRemoveSelected()
+        {
+            if (lvWttWeeks.SelectedItems.Count == 0) return;
+            var drop = new HashSet<long>(lvWttWeeks.SelectedItems.Cast<ListViewItem>().Select(i => L((Dictionary<string, object>)i.Tag, "series")));
+            WttSave(WttCurrent().Where(w => !drop.Contains(L(w, "series"))).ToList(), "Remove time trial week");
+        }
+
+        void WttSave(List<Dictionary<string, object>> weeks, string title)
+        {
+            string file = Path.Combine(root, @"runtime\wtt\schedule_edit.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, new JavaScriptSerializer().Serialize(weeks));
+            WttRun("set-schedule " + Q(file), title, r => { WttRefresh(true); WttFillCatalogue(); });
+        }
+
         static void AddField(FlowLayoutPanel f, string label, NumericUpDown n, int max)
         {
             n.Maximum = max; n.Minimum = 0; n.ThousandsSeparator = true; n.Font = Ui.Body; n.BorderStyle = BorderStyle.FixedSingle;
             n.Increment = max >= 100000000 ? 10000 : 10;
             f.Controls.Add(new FieldBox(label, n, Ui.P(max >= 100000000 ? 118 : 92)));
+        }
+
+        // ================================================================== run 53: Store & sales, Store grants,
+        // Players & leaderboards, Server settings. Data comes from the sync service's read-only admin views
+        // (127.0.0.1:8781/retr0/admin/sales|times|players|server_variables) and from files in runtime\sync_data.
+        // Nothing here contacts anything but this PC; no salt, token or device id is ever shown.
+        const string AdminBase = "http://127.0.0.1:8781/retr0/admin/";
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        string SyncData(string name) { return Path.Combine(root, "runtime", "sync_data", name); }
+
+        // GET an admin view on a worker thread; done runs on the UI thread with the parsed JSON (or null and an error).
+        void AdminGet(string view, Action<object, string> done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                object data = null; string err = null;
+                try { using (var wc = new WebClient { Encoding = Encoding.UTF8 }) data = Json.DeserializeObject(wc.DownloadString(AdminBase + view)); }
+                catch (WebException e) { err = e.Response == null ? "the sync service is not running (start the server With sync)" : e.Message; }
+                catch (Exception e) { err = e.Message; }
+                try { BeginInvoke((Action)delegate { done(data, err); }); } catch { }
+            });
+        }
+
+        static object ReadJsonFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8)) return Json.DeserializeObject(sr.ReadToEnd());
+            }
+            catch { return null; }
+        }
+
+        static Dictionary<string, object> D(object o) { return o as Dictionary<string, object> ?? new Dictionary<string, object>(); }
+        static IEnumerable<object> A(object o) { var e = o as IEnumerable; return e == null || o is string ? new object[0] : e.Cast<object>(); }
+        static long N(Dictionary<string, object> d, string k) { try { return Convert.ToInt64(Get(d, k, 0)); } catch { return 0; } }
+        static string S(Dictionary<string, object> d, string k) { return Convert.ToString(Get(d, k, "")); }
+        static string Money(long v) { return v == 0 ? "" : v.ToString("N0"); }
+        static string RaceTime(long ms) { return ms <= 0 ? "" : (ms / 60000) + ":" + ((ms / 1000) % 60).ToString("00") + "." + (ms % 1000).ToString("000"); }
+
+        // Clickable column headers sort the list (numbers by value; a sub-item's Tag, when set, is the sort key).
+        sealed class RowSorter : IComparer
+        {
+            readonly int col; readonly bool asc;
+            public RowSorter(int col, bool asc) { this.col = col; this.asc = asc; }
+            static object Key(ListViewItem it, int c)
+            {
+                if (c >= it.SubItems.Count) return "";
+                var si = it.SubItems[c];
+                if (si.Tag is IComparable) return si.Tag;
+                double d;
+                string t = si.Text.Replace(",", "").Trim();
+                if (t.Length > 0 && double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d)) return d;
+                return si.Text;
+            }
+            public int Compare(object x, object y)
+            {
+                object a = Key((ListViewItem)x, col), b = Key((ListViewItem)y, col);
+                int r = a.GetType() == b.GetType() ? ((IComparable)a).CompareTo(b)
+                      : a is string ? 1 : b is string ? -1 : Convert.ToDouble(a).CompareTo(Convert.ToDouble(b));
+                return asc ? r : -r;
+            }
+        }
+
+        static void Sortable(ThemedList lv)
+        {
+            lv.HeaderStyle = ColumnHeaderStyle.Clickable;
+            int last = -1; bool asc = true;
+            lv.ColumnClick += (s, e) =>
+            {
+                asc = e.Column == last ? !asc : true; last = e.Column;
+                lv.ListViewItemSorter = new RowSorter(e.Column, asc);
+                lv.Sort();
+            };
+        }
+
+        static ListViewItem Row(params string[] cells)
+        {
+            var it = new ListViewItem(cells.Length > 0 ? cells[0] ?? "" : "");
+            for (int i = 1; i < cells.Length; i++) it.SubItems.Add(cells[i] ?? "");
+            return it;
+        }
+
+        static TextBox SearchBox()
+        {
+            return new TextBox { BorderStyle = BorderStyle.FixedSingle, Font = Ui.Body };
+        }
+
+        // ------------------------------------------------------------------ car names (runtime\sync_data\cars.json)
+        Dictionary<long, string> carNames;
+        DateTime carNamesStamp;
+        string CarName(long id)
+        {
+            try
+            {
+                string path = SyncData("cars.json");
+                var stamp = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
+                if (carNames == null || stamp != carNamesStamp)
+                {
+                    carNamesStamp = stamp;
+                    carNames = new Dictionary<long, string>();
+                    foreach (var c in A(Get(D(ReadJsonFile(path)), "cars", null)))
+                    {
+                        var cd = D(c);
+                        carNames[N(cd, "id")] = S(cd, "name");
+                    }
+                }
+            }
+            catch { if (carNames == null) carNames = new Dictionary<long, string>(); }
+            string n;
+            return carNames.TryGetValue(id, out n) && n.Length > 0 ? n : "car #" + id;
+        }
+
+        // ------------------------------------------------------------------ store & sales
+        StateLine salesState; Hint salesDetail, recSalesHint; Card salesCard, packsCard;
+        readonly ThemedList lvSales = new ThemedList(), lvPacks = new ThemedList();
+        readonly NumericUpDown numStoreSales = new NumericUpDown();
+        readonly TextBox txtPackSearch = SearchBox();
+        readonly ThemedCombo cboPackKind = new ThemedCombo();
+        sealed class PackRow { public long Id, Rs, Gold, Ms; public string Name, Cars, Kind; }
+        List<PackRow> allPacks = new List<PackRow>();
+        Dictionary<string, object> lastSales;
+
+        Page StorePage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Store & sales", "Weekly pack sales from the sync service · runtime\\sync_data\\packs.json, recpacks.json, sales.json"));
+
+            salesCard = new Card("This week's sales", "");
+            salesState = salesCard.Add(new StateLine());
+            salesDetail = salesCard.Add(new Hint("Not loaded yet."));
+            var f = salesCard.Add(Flow());
+            Btn(f, "Refresh", G.Restart, BtnKind.Normal, delegate { LoadSales(); });
+            Btn(f, "Reset to rotation", G.Undo, BtnKind.Normal, delegate { ResetSales(); });
+            Btn(f, "Open sales.json", G.OpenFile, BtnKind.Normal, delegate
+            {
+                if (File.Exists(SyncData("sales.json"))) OpenForEdit(SyncData("sales.json"));
+                else Feed("No sales.json - the weekly rotation is used", FeedKind.Info);
+            });
+            // How many pack sales the game gets each week (RETR0_PACK_SALES in config\panel.json, same as Server settings).
+            var cf = salesCard.Add(Flow());
+            numStoreSales.Minimum = 0; numStoreSales.Maximum = 40; numStoreSales.Font = Ui.Body; numStoreSales.BorderStyle = BorderStyle.FixedSingle;
+            string cur; numStoreSales.Value = PanelEnv().TryGetValue("RETR0_PACK_SALES", out cur) ? Math.Min(40, int.Parse(cur)) : 40;
+            var nb = new FieldBox("Pack sales per week (0-40)", numStoreSales, Ui.P(190));
+            cf.Controls.Add(nb);
+            var apply = Btn(cf, "Apply and restart server", G.Restart, BtnKind.Primary, delegate
+            {
+                numPackSales.Value = numStoreSales.Value;
+                if (SavePanelEnv()) ServerCommand("restart" + SyncArg(), "Restart server (" + numStoreSales.Value + " pack sales)");
+            });
+            apply.Margin = new Padding(0, Math.Max(0, nb.Height - apply.Height), Ui.P(8), Ui.P(8));
+            salesCard.Add(new Hint("Fewer sales make the game's store load faster. A new random set is picked every Monday 00:00 UTC; " +
+                                   "games see the change on their next start."));
+            foreach (var c in new[] { "Slot", "Pack", "R$", "Gold", "M$", "Name", "Cars" })
+                lvSales.Columns.Add(c, c == "Cars" ? Ui.P(200) : c == "Name" ? Ui.P(260) : c == "Slot" || c == "Pack" ? Ui.P(60) : Ui.P(85),
+                                    c == "Slot" || c == "Pack" || c == "R$" || c == "Gold" || c == "M$" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvSales.Height = Ui.P(26) * 8 + Ui.P(14);
+            Sortable(lvSales);
+            salesCard.Add(lvSales);
+
+            var rec = new Card("Rec pack sales", "experimental");
+            recSalesHint = rec.Add(new Hint("Not loaded yet."));
+            rec.Add(new Hint("Rec (VIP) pack sales use the 33 adhoc store slots (10571-10603). They are off by default because " +
+                             "the game's store did not show them in testing; the game's own Recommended Packs still offer rec packs " +
+                             "(free with the RETR0 client). To try them: pin rec packs below, or set RETR0_REC_SALES on Server settings."));
+            p.AddRow(false, 8, salesCard, 4, rec);
+
+            packsCard = new Card("Pack browser", "select packs, then Pin");
+            var pf = packsCard.Add(Flow());
+            txtPackSearch.TextChanged += delegate { FillPacks(); };
+            pf.Controls.Add(new FieldBox("Search name, car or id", txtPackSearch, Ui.P(240)));
+            cboPackKind.Width = Ui.P(160);
+            foreach (var k in new[] { "All packs", "Store packs", "Rec packs" }) cboPackKind.Items.Add(k);
+            cboPackKind.SelectedIndex = 1;
+            cboPackKind.SelectedIndexChanged += delegate { FillPacks(); };
+            var kb = new FieldBox("Kind", cboPackKind, Ui.P(160));
+            pf.Controls.Add(kb);
+            var pin = Btn(pf, "Pin to this week's sales", G.Check, BtnKind.Primary, delegate { PinPacks(true); });
+            pin.Margin = new Padding(0, Math.Max(0, kb.Height - pin.Height), Ui.P(8), Ui.P(8));
+            var unpin = Btn(pf, "Unpin", G.Delete, BtnKind.Normal, delegate { PinPacks(false); });
+            unpin.Margin = new Padding(0, Math.Max(0, kb.Height - unpin.Height), Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "Id", "Kind", "R$", "Gold", "M$", "Name", "Cars" })
+                lvPacks.Columns.Add(c, c == "Cars" ? Ui.P(320) : c == "Name" ? Ui.P(360) : c == "Kind" ? Ui.P(110) : c == "Id" ? Ui.P(80) : Ui.P(90),
+                                    c == "Id" || c == "R$" || c == "Gold" || c == "M$" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvPacks.MultiSelect = true;
+            Sortable(lvPacks);
+            packsCard.Add(lvPacks); packsCard.FillRow = lvPacks; packsCard.FillMin = Ui.P(200);
+            packsCard.Add(new Hint("Pinned packs replace the weekly rotation (up to 40 store packs, 33 rec packs). The game reads the " +
+                                   "sales on its next start; no server restart is needed. sales.json is written through a temporary " +
+                                   "file and the previous one is kept as sales.json.bak."));
+            p.AddRow(true, 12, packsCard);
+            return p;
+        }
+
+        void LoadSales(bool withCatalogue = true)
+        {
+            if (withCatalogue) LoadPackCatalogue();
+            AdminGet("sales", (data, err) =>
+            {
+                lvSales.BeginUpdate(); lvSales.Items.Clear();
+                if (err != null)
+                {
+                    lastSales = null;
+                    salesState.Set(Theme.T.Mut, "Unknown", "");
+                    salesDetail.Text = "Could not read the sales plan: " + err + ".";
+                    recSalesHint.Text = "";
+                    lvSales.EndUpdate(); UpdateOverviewStore();
+                    return;
+                }
+                var d = D(data); lastSales = d;
+                var sales = A(Get(d, "sales", null)).ToList(); var recs = A(Get(d, "rec_sales", null)).ToList();
+                foreach (var s in sales.Concat(recs))
+                {
+                    var sd = D(s); var pk = D(Get(sd, "pack", null));
+                    var it = Row(N(sd, "slot").ToString(), N(pk, "id").ToString(),
+                                 Money(N(pk, "rs")), Money(N(pk, "gold")), Money(N(pk, "ms")), S(pk, "name"),
+                                 string.Join(", ", A(Get(pk, "car_names", null)).Select(x => Convert.ToString(x))));
+                    lvSales.Items.Add(it);
+                }
+                lvSales.EndUpdate();
+                bool pinned = S(d, "source") == "sales.json";
+                salesState.Set(sales.Count > 0 ? Theme.T.Ok : Theme.T.Warn, sales.Count + " pack sales" + (recs.Count > 0 ? " + " + recs.Count + " rec" : ""),
+                               "until " + UnixDate(N(d, "end")) + " UTC");
+                salesCard.SetNote(pinned ? "pinned in sales.json" : "weekly rotation");
+                salesDetail.Text = (pinned ? "These are the packs pinned in sales.json. Reset to rotation goes back to a new random selection every week (Monday 00:00 UTC)."
+                                           : "A different set of car packs every week (Monday 00:00 UTC), picked from packs.json. Pin packs below to choose them yourself.") +
+                                   (S(d, "pack_sales_limit").Length > 0 ? " RETR0_PACK_SALES=" + S(d, "pack_sales_limit") + " limits the count." : "");
+                long perWeek = N(d, "rec_sales_per_week");
+                recSalesHint.Text = recs.Count > 0 ? "On: " + recs.Count + " rec pack sales this week (" + (perWeek > 0 ? "RETR0_REC_SALES=" + perWeek : "pinned in sales.json") + ")."
+                                                   : "Off - rec packs are still offered by the game's own Recommended Packs.";
+                UpdateOverviewStore();
+            });
+        }
+
+        void LoadPackCatalogue()
+        {
+            var rows = new List<PackRow>();
+            foreach (var file in new[] { "packs.json", "recpacks.json" })
+                foreach (var o in A(Get(D(ReadJsonFile(SyncData(file))), "packs", null)))
+                {
+                    var pd = D(o);
+                    var cars = A(Get(pd, "cars", null)).Select(c => Convert.ToInt64(c)).ToList();
+                    if (cars.Count == 0) continue;     // the sync service only offers packs with cars
+                    rows.Add(new PackRow
+                    {
+                        Id = N(pd, "id"), Kind = file == "packs.json" ? "store" : "rec", Name = S(pd, "name"),
+                        Cars = string.Join(", ", cars.Select(c => CarName(c))), Rs = N(pd, "a"), Gold = N(pd, "b"), Ms = N(pd, "c")
+                    });
+                }
+            allPacks = rows;
+            FillPacks();
+        }
+
+        void FillPacks()
+        {
+            string q = txtPackSearch.Text.Trim().ToLowerInvariant();
+            int kind = cboPackKind.SelectedIndex;
+            var pinned = PinnedIds();
+            var shown = allPacks.Where(r => (kind == 0 || (kind == 1) == (r.Kind == "store")) &&
+                                            (q.Length == 0 || r.Name.ToLowerInvariant().Contains(q) || r.Cars.ToLowerInvariant().Contains(q) || r.Id.ToString() == q))
+                                .Take(3000).ToList();
+            lvPacks.BeginUpdate(); lvPacks.Items.Clear();
+            foreach (var r in shown)
+            {
+                var it = Row(r.Id.ToString(), r.Kind + (pinned.Contains(r.Id) ? " · pinned" : ""), Money(r.Rs), Money(r.Gold), Money(r.Ms), r.Name, r.Cars);
+                it.Tag = r;
+                lvPacks.Items.Add(it);
+            }
+            lvPacks.EndUpdate();
+            packsCard.SetNote(allPacks.Count == 0 ? "packs.json not found - run pack_catalogue.py"
+                                                  : shown.Count + " of " + allPacks.Count + " packs · " + pinned.Count + " pinned");
+        }
+
+        HashSet<long> PinnedIds()
+        {
+            var d = D(ReadJsonFile(SyncData("sales.json")));
+            var ids = new HashSet<long>();
+            foreach (var k in new[] { "packs", "rec_packs" })
+                foreach (var o in A(Get(d, k, null))) { try { ids.Add(Convert.ToInt64(o)); } catch { } }
+            return ids;
+        }
+
+        void PinPacks(bool pin)
+        {
+            var sel = lvPacks.SelectedItems.Cast<ListViewItem>().Select(i => (PackRow)i.Tag).ToList();
+            if (sel.Count == 0) { Feed("Select packs in the list first", FeedKind.Info); return; }
+            var d = D(ReadJsonFile(SyncData("sales.json")));
+            var store = A(Get(d, "packs", null)).Select(o => Convert.ToInt64(o)).ToList();
+            var rec = A(Get(d, "rec_packs", null)).Select(o => Convert.ToInt64(o)).ToList();
+            foreach (var r in sel)
+            {
+                var list = r.Kind == "store" ? store : rec;
+                if (pin && !list.Contains(r.Id)) list.Add(r.Id);
+                if (!pin) list.Remove(r.Id);
+            }
+            if (store.Count > 40 || rec.Count > 33)
+            {
+                MessageBox.Show(this, "The store has 40 sale slots for store packs and 33 for rec packs.\n\nPinned now: " +
+                                store.Count + " store packs, " + rec.Count + " rec packs. Unpin some first.", "Store & sales",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (pin && rec.Count > 0 && sel.Any(r => r.Kind == "rec") &&
+                !Ask2("Rec pack sales are experimental: the game's store did not show them in testing.\n\nPin anyway?", "Store & sales")) return;
+            d["packs"] = store; d["rec_packs"] = rec;
+            if (store.Count == 0) d.Remove("packs");
+            if (rec.Count == 0) d.Remove("rec_packs");
+            if (d.Count == 0) { ResetSales(true); return; }
+            if (WriteSalesJson(Json.Serialize(d)))
+                Feed((pin ? "Pinned " : "Unpinned ") + sel.Count + " pack(s) · " + store.Count + " store, " + rec.Count + " rec pinned", FeedKind.Good);
+            LoadSales();
+        }
+
+        bool WriteSalesJson(string json)
+        {
+            string path = SyncData("sales.json"), tmp = path + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
+                else File.Move(tmp, path);
+                Log("  wrote " + path);
+                return true;
+            }
+            catch (Exception e) { Log("! could not write sales.json: " + e.Message); Feed("Could not write sales.json", FeedKind.Bad); return false; }
+        }
+
+        void ResetSales(bool quiet = false)
+        {
+            string path = SyncData("sales.json");
+            if (!File.Exists(path)) { if (!quiet) Feed("No sales.json - the weekly rotation is already used", FeedKind.Info); LoadSales(); return; }
+            if (!quiet && !Ask2("Remove sales.json and go back to the weekly rotation?\n\nA copy is kept as sales.json.bak.", "Store & sales")) return;
+            try
+            {
+                if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
+                File.Move(path, path + ".bak");
+                Feed("Sales reset to the weekly rotation (old file: sales.json.bak)", FeedKind.Good);
+            }
+            catch (Exception e) { Log("! " + e.Message); Feed("Could not reset sales", FeedKind.Bad); }
+            LoadSales();
+        }
+
+        // ------------------------------------------------------------------ store grants (client build)
+        readonly ThemedList lvApks = new ThemedList(), lvGrants = new ThemedList();
+        readonly Dictionary<string, string> apkHashes = new Dictionary<string, string>();
+        Card apkCard;
+
+        // What the RETR0 client build changes in the store (STORE_PRESERVATION_GRANTS.md, SP-21 to SP-25).
+        static readonly string[,] GrantNotes =
+        {
+            { "Currency packs", "SP-22", "R$, M$ and Gold packages in the M$ / R$ / Gold tabs are awarded free on the device; nothing reaches Google Play." },
+            { "Sale packs", "SP-24", "The 40 weekly pack sales (store slots 10426-10614) are granted free like any other store product." },
+            { "Rec packs", "SP-25", "Recommended Packs (VIP rec packs) are granted free; the card stays listed after the grant." },
+            { "LAN client catalogue", "SP-25", "The LAN client lists 97 extra SKUs (currency, sale and adhoc slots) so the store can show them without Google Play." },
+            { "Store available", "run 52", "64-bit only: lets purchases work on an emulator with no Google account. Removed from 32-bit builds (it emptied the currency tabs on the K1)." },
+        };
+
+        Page GrantsPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Store grants", "Store preservation grants in the RETR0 client APK · client.cmd · phone.cmd"));
+
+            var dev = new Card("Which build is installed", "prints sha256 <hash> -> <file name>");
+            var f = dev.Add(Flow());
+            Btn(f, "Emulator client status", G.Info, BtnKind.Normal, delegate { RunScript("client.cmd", "status", "Client status (emulator)"); });
+            Btn(f, "Phone / tablet status", G.Info, BtnKind.Normal, delegate
+            {
+                PhoneCommand("status", "Phone status");
+            });
+            Btn(f, "Open APK folder", G.OpenFolder, BtnKind.Normal, delegate { Explore(Path.Combine(root, "client", "apk")); });
+            dev.Add(new Hint("Match the printed sha256 with the list below. One APK holds both the 64-bit (arm64) and 32-bit (armv7) " +
+                             "game library; the device picks one (the emulator runs 64-bit, the K1 tablet 32-bit). " +
+                             "The LAN client is for phones and tablets that play over Wi-Fi."));
+
+            var notes = new Card("What the client build changes", "free, local only");
+            foreach (var c in new[] { "Grant", "Ref", "What it does" })
+                lvGrants.Columns.Add(c, c == "What it does" ? Ui.P(300) : c == "Grant" ? Ui.P(150) : Ui.P(60));
+            for (int i = 0; i < GrantNotes.GetLength(0); i++)
+            {
+                var it = Row(GrantNotes[i, 0], GrantNotes[i, 1], GrantNotes[i, 2]);
+                it.ToolTipText = GrantNotes[i, 2];
+                lvGrants.Items.Add(it);
+            }
+            lvGrants.Height = Ui.P(26) * (GrantNotes.GetLength(0) + 1) + Ui.P(14);
+            notes.Add(lvGrants);
+            p.AddRow(false, 5, dev, 7, notes);
+
+            apkCard = new Card("Client builds", "client\\apk");
+            var af = apkCard.Add(Flow());
+            Btn(af, "Refresh", G.Restart, BtnKind.Chip, delegate { LoadApks(); });
+            foreach (var c in new[] { "File", "Build", "Size", "Modified", "sha256" })
+                lvApks.Columns.Add(c, c == "File" ? Ui.P(330) : c == "Build" ? Ui.P(200) : c == "sha256" ? Ui.P(150) : Ui.P(110),
+                                   c == "Size" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            Sortable(lvApks);
+            apkCard.Add(lvApks); apkCard.FillRow = lvApks; apkCard.FillMin = Ui.P(180);
+            apkCard.Add(new Hint("Install a build from Emulator & client (emulator) or Phone & tablet (USB device). _signed files are " +
+                                 "the installable ones; the others are the unsigned outputs of the build."));
+            p.AddRow(true, 12, apkCard);
+            return p;
+        }
+
+        static string ApkBuild(string name)
+        {
+            string n = name.ToLowerInvariant();
+            string b = n.Contains("lan_client") ? "RETR0 LAN client" : n.Contains("retr0_client") ? "RETR0 client"
+                     : n.Contains("store_grant_test") ? "store grant test" : n.Contains("original") ? "original (unchanged)" : "other";
+            if (n.Contains("diag")) b += ", diagnostic";
+            if (n.Contains("k1_")) b += ", K1 copy";
+            if (n.Contains("_v0.")) b += ", old";
+            return b + (n.Contains("signed") ? " · signed" : "");
+        }
+
+        void LoadApks()
+        {
+            string dir = Path.Combine(root, "client", "apk");
+            lvApks.BeginUpdate(); lvApks.Items.Clear();
+            var todo = new List<KeyValuePair<ListViewItem, FileInfo>>();
+            try
+            {
+                foreach (var fi in new DirectoryInfo(dir).GetFiles("*.apk").OrderByDescending(x => x.LastWriteTimeUtc))
+                {
+                    string key = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks, h;
+                    var it = Row(fi.Name, ApkBuild(fi.Name), (fi.Length / 1048576.0).ToString("0.0") + " MB",
+                                 fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm"), apkHashes.TryGetValue(key, out h) ? h : "…");
+                    it.SubItems[2].Tag = fi.Length;
+                    lvApks.Items.Add(it);
+                    if (h == null) todo.Add(new KeyValuePair<ListViewItem, FileInfo>(it, fi));
+                }
+                apkCard.SetNote("client\\apk · " + lvApks.Items.Count + " files");
+            }
+            catch (Exception e) { apkCard.SetNote("client\\apk not readable: " + e.Message); }
+            lvApks.EndUpdate();
+            if (todo.Count == 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                foreach (var kv in todo)
+                {
+                    string h;
+                    try
+                    {
+                        using (var sha = System.Security.Cryptography.SHA256.Create())
+                        using (var fs = new FileStream(kv.Value.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            h = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant().Substring(0, 16) + "…";
+                    }
+                    catch { h = "unreadable"; }
+                    var item = kv.Key; var fi = kv.Value;
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            apkHashes[fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks] = h;
+                            if (item.ListView != null) item.SubItems[4].Text = h;
+                        });
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        // ------------------------------------------------------------------ assets (run 55)
+        // services\local_service\asset_tool.py does the work (one JSON object per command). The packs are
+        // cdn\rr3\live\<list>\<md5 of the list>.bin and the lists live in client\res.zip, which devices need a copy of
+        // (ASSET_DOWNLOAD_PROTOCOL.md). Every res.zip change is backed up to backups\assets\res_zip first; replacing a
+        // file in a pack writes a NEW pack and keeps the old one, so restoring a res.zip backup undoes it.
+        const string AssetTool = @"services\local_service\asset_tool.py";
+        readonly ThemedList lvCdnPacks = new ThemedList(), lvPackFiles = new ThemedList(), lvResFiles = new ThemedList();
+        readonly TextBox txtCdnSearch = SearchBox(), txtPackFileSearch = SearchBox(), txtResSearch = SearchBox();
+        readonly ThemedCombo cboAssetDevice = new ThemedCombo();
+        Card cdnPacksCard, packFilesCard, resCard;
+        List<Dictionary<string, object>> assetPacks = new List<Dictionary<string, object>>(), packFiles = new List<Dictionary<string, object>>(),
+                                         resFiles = new List<Dictionary<string, object>>();
+        string packFilesList = "";
+
+        static string SizeText(long b)
+        {
+            if (b >= 1L << 30) return (b / (double)(1L << 30)).ToString("0.00") + " GB";
+            if (b >= 1L << 20) return (b / (double)(1L << 20)).ToString("0.0") + " MB";
+            if (b >= 1L << 10) return (b / 1024.0).ToString("0.0") + " KB";
+            return b + " B";
+        }
+
+        UiButton SearchRow(Control f, FieldBox sb, params UiButton[] buttons)
+        {
+            foreach (var b in buttons) b.Margin = new Padding(0, Math.Max(0, sb.Height - b.Height), Ui.P(8), Ui.P(8));
+            return buttons.Length > 0 ? buttons[0] : null;
+        }
+
+        Page AssetsPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Assets", "CDN packs in cdn\\rr3\\live · their lists in client\\res.zip · asset_tool.py · devices need the new res.zip after a change"));
+
+            cdnPacksCard = new Card("Packs", "");
+            var f = cdnPacksCard.Add(Flow());
+            txtCdnSearch.TextChanged += delegate { FillCdnPacks(); };
+            var sb = new FieldBox("Search packs", txtCdnSearch, Ui.P(220)); f.Controls.Add(sb);
+            SearchRow(f, sb,
+                Btn(f, "Show files", G.OpenFolder, BtnKind.Primary, delegate { LoadPackFiles(); }),
+                Btn(f, "Check pack", G.Check, BtnKind.Normal, delegate { VerifyPack(); }),
+                Btn(f, "Turn off...", G.Stop, BtnKind.Normal, delegate { TogglePack(false); }),
+                Btn(f, "Turn on", G.Play, BtnKind.Normal, delegate { TogglePack(true); }),
+                Btn(f, "Refresh", G.Restart, BtnKind.Normal, delegate { LoadAssets(); }));
+            foreach (var c in new[] { "Pack", "Files", "Size", "State", "Downloads", "Not found", "Last download", "Old versions" })
+                lvCdnPacks.Columns.Add(c, c == "Pack" ? Ui.P(300) : c == "Last download" ? Ui.P(130) : Ui.P(80),
+                                    c == "Files" || c == "Size" || c == "Downloads" || c == "Not found" || c == "Old versions" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvCdnPacks.Height = Ui.P(26) * 8 + Ui.P(14);
+            lvCdnPacks.DoubleClick += delegate { LoadPackFiles(); };
+            Sortable(lvCdnPacks);
+            cdnPacksCard.Add(lvCdnPacks);
+            cdnPacksCard.Add(new Hint("Downloads and Not found come from runtime\\recorder\\requests.jsonl. A pack that is turned off is moved to " +
+                                   "cdn\\rr3\\disabled\\: games that still need it retry and then show a download error. Old versions are earlier " +
+                                   "packs kept so a res.zip backup can be restored."));
+            p.AddRow(false, 12, cdnPacksCard);
+
+            packFilesCard = new Card("Files in the pack", "pick a pack and press Show files");
+            var ff = packFilesCard.Add(Flow());
+            txtPackFileSearch.TextChanged += delegate { FillPackFiles(); };
+            var sb2 = new FieldBox("Search files", txtPackFileSearch, Ui.P(200)); ff.Controls.Add(sb2);
+            SearchRow(ff, sb2,
+                Btn(ff, "Extract...", G.Down, BtnKind.Normal, delegate { ExtractPackFile(); }),
+                Btn(ff, "Replace...", G.Edit, BtnKind.Primary, delegate { ReplacePackFile(); }));
+            foreach (var c in new[] { "File", "Size", "Stored", "Zipped" })
+                lvPackFiles.Columns.Add(c, c == "File" ? Ui.P(330) : Ui.P(70), c == "File" || c == "Zipped" ? HorizontalAlignment.Left : HorizontalAlignment.Right);
+            lvPackFiles.Height = Ui.P(26) * 9 + Ui.P(14);
+            Sortable(lvPackFiles);
+            packFilesCard.Add(lvPackFiles);
+            packFilesCard.Add(new Hint("Replace writes a new pack and a new list into res.zip. Push res.zip to each device afterwards; the game then " +
+                                       "downloads only the changed file."));
+
+            resCard = new Card("res.zip", "client\\res.zip, copied into the game's files on each device");
+            var rf = resCard.Add(Flow());
+            txtResSearch.TextChanged += delegate { FillResFiles(); };
+            var sb3 = new FieldBox("Search res.zip", txtResSearch, Ui.P(200)); rf.Controls.Add(sb3);
+            SearchRow(rf, sb3,
+                Btn(rf, "Extract...", G.Down, BtnKind.Normal, delegate { ExtractResFile(); }),
+                Btn(rf, "Replace...", G.Edit, BtnKind.Primary, delegate { ReplaceResFile(); }),
+                Btn(rf, "Restore backup...", G.Undo, BtnKind.Normal, delegate { RestoreRes(); }));
+            foreach (var c in new[] { "File", "Size" })
+                lvResFiles.Columns.Add(c, c == "File" ? Ui.P(330) : Ui.P(80), c == "File" ? HorizontalAlignment.Left : HorizontalAlignment.Right);
+            lvResFiles.Height = Ui.P(26) * 9 + Ui.P(14);
+            Sortable(lvResFiles);
+            resCard.Add(lvResFiles);
+            var df = resCard.Add(Flow());
+            cboAssetDevice.Width = Ui.P(220);
+            var dbox = new FieldBox("Device", cboAssetDevice, Ui.P(220)); df.Controls.Add(dbox);
+            SearchRow(df, dbox,
+                Btn(df, "Push res.zip", G.Send, BtnKind.Primary, delegate { PushRes(); }),
+                Btn(df, "Find devices", G.Devices, BtnKind.Normal, delegate { LoadAssetDevices(); }));
+            resCard.Add(new Hint("res.zip must keep the APK's length (a padding entry absorbs changes). Push stops the game, copies res.zip " +
+                                 "into its files and checks the copy. Asset lists change only through the pack Replace."));
+            p.AddRow(false, 6, packFilesCard, 6, resCard);
+            return p;
+        }
+
+        void AssetRun(string args, string title, Action<Dictionary<string, object>> then, bool quiet = false)
+        {
+            RunJsonTool(AssetTool, args, title, quiet, then);
+        }
+
+        // packs, then res.zip, then `after` (the tool runs one command at a time)
+        void LoadAssets(Action after = null)
+        {
+            AssetRun("packs", "Read packs", r =>
+            {
+                assetPacks = A(Get(r, "packs", null)).Select(o => D(o)).ToList();
+                long total = assetPacks.Sum(x => N(x, "bytes"));
+                int bad = assetPacks.Count(x => S(x, "state") != "ok");
+                cdnPacksCard.SetNote(assetPacks.Count + " packs, " + SizeText(total) + (bad > 0 ? " · " + bad + " not ok" : " · all ok"));
+                FillCdnPacks();
+                AssetRun("res-list", "Read res.zip", r2 =>
+                {
+                    resFiles = A(Get(r2, "files", null)).Select(o => D(o)).ToList(); FillResFiles();
+                    if (after != null) after();
+                }, true);
+            }, true);
+            LoadAssetDevices();
+        }
+
+        void FillCdnPacks()
+        {
+            string q = txtCdnSearch.Text.Trim().ToLowerInvariant(), keep = SelectedCdnPack();
+            lvCdnPacks.BeginUpdate(); lvCdnPacks.Items.Clear();
+            foreach (var x in assetPacks)
+            {
+                string name = S(x, "list");
+                if (q.Length > 0 && !name.ToLowerInvariant().Contains(q)) continue;
+                var dl = D(Get(x, "downloads", null));
+                string st = S(x, "state");
+                var it = Row(name, N(x, "entries").ToString(), SizeText(N(x, "bytes")),
+                             st == "ok" ? "On" : st == "disabled" ? "Off" : st, N(dl, "ok").ToString(), N(dl, "missing").ToString(),
+                             S(dl, "last").Replace("T", " "), N(x, "old_versions").ToString());
+                it.SubItems[1].Tag = N(x, "entries"); it.SubItems[2].Tag = N(x, "bytes"); it.SubItems[4].Tag = N(dl, "ok");
+                it.SubItems[5].Tag = N(dl, "missing"); it.SubItems[7].Tag = N(x, "old_versions");
+                if (st != "ok") it.ForeColor = st == "disabled" ? Theme.T.Mut : Color.IndianRed;
+                it.Tag = name;
+                lvCdnPacks.Items.Add(it);
+                if (name == keep) it.Selected = true;
+            }
+            lvCdnPacks.EndUpdate();
+        }
+
+        string SelectedCdnPack() { return lvCdnPacks.SelectedItems.Count == 0 ? null : (string)lvCdnPacks.SelectedItems[0].Tag; }
+
+        void VerifyPack()
+        {
+            string name = SelectedCdnPack(); if (name == null) { Feed("Select a pack first", FeedKind.Info); return; }
+            AssetRun("verify " + name, "Check " + name, r =>
+            {
+                bool good = Convert.ToBoolean(Get(r, "good", false));
+                string msg = good ? name + ": all " + N(r, "entries") + " files match their list (key, length, MD5)."
+                                  : name + ": " + N(r, "bad_count") + " file(s) do not match" + (N(r, "extra_bytes") != 0 ? ", " + N(r, "extra_bytes") + " extra bytes" : "") + ".\n\n" +
+                                    string.Join("\n", A(Get(r, "bad", null)).Select(o => D(o)).Take(15).Select(b => S(b, "path") + "  (" + S(b, "problem") + ")"));
+                Log("  " + msg.Replace("\n", "\n  "));
+                MessageBox.Show(this, msg, "Check pack", MessageBoxButtons.OK, good ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            });
+        }
+
+        void TogglePack(bool on)
+        {
+            string name = SelectedCdnPack(); if (name == null) { Feed("Select a pack first", FeedKind.Info); return; }
+            if (!on && !Ask2("Turn off " + name + "?\n\nThe server stops offering it (the file moves to cdn\\rr3\\disabled\\). Games that have not " +
+                             "downloaded it yet retry and then show a download error. Turn it on again to undo.", "Assets")) return;
+            AssetRun((on ? "enable " : "disable ") + name, (on ? "Turn on " : "Turn off ") + name, r => LoadAssets());
+        }
+
+        void LoadPackFiles()
+        {
+            string name = SelectedCdnPack(); if (name == null) { Feed("Select a pack first", FeedKind.Info); return; }
+            AssetRun("pack-files " + name, "Read " + name, r =>
+            {
+                packFilesList = name;
+                packFiles = A(Get(r, "files", null)).Select(o => D(o)).ToList();
+                packFilesCard.SetNote(name + " · " + N(r, "total") + " files");
+                FillPackFiles();
+            }, true);
+        }
+
+        void FillPackFiles()
+        {
+            string q = txtPackFileSearch.Text.Trim().ToLowerInvariant();
+            lvPackFiles.BeginUpdate(); lvPackFiles.Items.Clear();
+            foreach (var x in packFiles)
+            {
+                string path = S(x, "path");
+                if (q.Length > 0 && !path.ToLowerInvariant().Contains(q)) continue;
+                var it = Row(path, SizeText(N(x, "size")), SizeText(N(x, "stored")), Convert.ToBoolean(Get(x, "compressed", false)) ? "yes" : "");
+                it.SubItems[1].Tag = N(x, "size"); it.SubItems[2].Tag = N(x, "stored");
+                it.Tag = path;
+                lvPackFiles.Items.Add(it);
+            }
+            lvPackFiles.EndUpdate();
+        }
+
+        string AskSavePath(string suggested)
+        {
+            using (var d = new SaveFileDialog { FileName = Path.GetFileName(suggested), Title = "Save a copy" })
+                return d.ShowDialog(this) == DialogResult.OK ? d.FileName : null;
+        }
+
+        string AskOpenPath(string title)
+        {
+            using (var d = new OpenFileDialog { Title = title, CheckFileExists = true })
+                return d.ShowDialog(this) == DialogResult.OK ? d.FileName : null;
+        }
+
+        void ExtractPackFile()
+        {
+            if (lvPackFiles.SelectedItems.Count == 0) { Feed("Select a file first", FeedKind.Info); return; }
+            string path = (string)lvPackFiles.SelectedItems[0].Tag, out_ = AskSavePath(path.Replace('/', '\\'));
+            if (out_ == null) return;
+            AssetRun("pack-extract " + packFilesList + " " + Q(path) + " " + Q(out_), "Extract " + Path.GetFileName(path), r => Log("  saved " + out_));
+        }
+
+        void ReplacePackFile()
+        {
+            if (lvPackFiles.SelectedItems.Count == 0) { Feed("Select a file first", FeedKind.Info); return; }
+            string path = (string)lvPackFiles.SelectedItems[0].Tag, src = AskOpenPath("New file for " + path);
+            if (src == null) return;
+            if (!Ask2("Replace " + path + " in " + packFilesList + " with\n" + src + "?\n\nA new pack and list are written; res.zip is backed up " +
+                      "first and the old pack stays, so Restore backup undoes it. Then push res.zip to each device.", "Assets")) return;
+            AssetRun("pack-replace " + packFilesList + " " + Q(path) + " " + Q(src), "Replace " + Path.GetFileName(path), r =>
+            {
+                Log("  new pack " + S(r, "new_pack") + " (old " + S(r, "old_pack") + " kept) · res.zip backup " + S(r, "backup") +
+                    " · padding left " + SizeText(N(r, "padding_left")));
+                LoadAssets(delegate { LoadPackFiles(); OfferPush(); });
+            });
+        }
+
+        void FillResFiles()
+        {
+            string q = txtResSearch.Text.Trim().ToLowerInvariant();
+            lvResFiles.BeginUpdate(); lvResFiles.Items.Clear();
+            foreach (var x in resFiles)
+            {
+                string name = S(x, "name");
+                if (q.Length > 0 && !name.ToLowerInvariant().Contains(q)) continue;
+                var it = Row(name, SizeText(N(x, "size")));
+                it.SubItems[1].Tag = N(x, "size"); it.Tag = name;
+                lvResFiles.Items.Add(it);
+            }
+            lvResFiles.EndUpdate();
+            resCard.SetNote(resFiles.Count + " files in client\\res.zip");
+        }
+
+        void ExtractResFile()
+        {
+            if (lvResFiles.SelectedItems.Count == 0) { Feed("Select a file first", FeedKind.Info); return; }
+            string name = (string)lvResFiles.SelectedItems[0].Tag, out_ = AskSavePath(name.Replace('/', '\\'));
+            if (out_ == null) return;
+            AssetRun("res-extract " + Q(name) + " " + Q(out_), "Extract " + Path.GetFileName(name), r => Log("  saved " + out_));
+        }
+
+        void ReplaceResFile()
+        {
+            if (lvResFiles.SelectedItems.Count == 0) { Feed("Select a file first", FeedKind.Info); return; }
+            string name = (string)lvResFiles.SelectedItems[0].Tag, src = AskOpenPath("New file for " + name);
+            if (src == null) return;
+            if (!Ask2("Replace " + name + " in res.zip with\n" + src + "?\n\nres.zip is backed up first. Then push it to each device.", "Assets")) return;
+            AssetRun("res-replace " + Q(name) + " " + Q(src), "Replace " + Path.GetFileName(name), r =>
+            {
+                Log("  res.zip backup " + S(r, "backup") + " · padding left " + SizeText(N(r, "padding_left")));
+                LoadAssets(OfferPush);
+            });
+        }
+
+        void RestoreRes()
+        {
+            AssetRun("res-backups", "Read backups", r =>
+            {
+                var names = A(Get(r, "backups", null)).Select(o => S(D(o), "name")).ToList();
+                if (names.Count == 0) { MessageBox.Show(this, "There are no res.zip backups yet.", "Assets"); return; }
+                using (var f = new Form
+                {
+                    Text = "Restore res.zip", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+                    MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Ui.Body,
+                    ClientSize = new Size(Ui.P(440), Ui.P(300)), BackColor = Theme.T.Card, ForeColor = Theme.T.Ink
+                })
+                {
+                    f.Controls.Add(new Label { Text = "Backups, newest first (each is res.zip as it was BEFORE that change):", Location = new Point(Ui.P(14), Ui.P(10)), AutoSize = true });
+                    var lb = new ListBox { Location = new Point(Ui.P(14), Ui.P(34)), Size = new Size(Ui.P(412), Ui.P(210)), BackColor = Theme.T.Input, ForeColor = Theme.T.Ink };
+                    lb.Items.AddRange(names.Cast<object>().ToArray()); lb.SelectedIndex = 0;
+                    var ok = new Button { Text = "Restore", DialogResult = DialogResult.OK, Location = new Point(Ui.P(246), Ui.P(258)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                    var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(Ui.P(340), Ui.P(258)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                    f.Controls.AddRange(new Control[] { lb, ok, cancel });
+                    f.AcceptButton = ok; f.CancelButton = cancel;
+                    if (f.ShowDialog(this) != DialogResult.OK || lb.SelectedItem == null) return;
+                    string pick = (string)lb.SelectedItem;
+                    AssetRun("res-restore " + Q(pick), "Restore " + pick, r2 => { Log("  current res.zip kept as " + S(r2, "backup")); LoadAssets(OfferPush); });
+                }
+            }, true);
+        }
+
+        void LoadAssetDevices()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string list = RunCapture("adb", "devices -l", 3000);
+                var devs = new List<string>();
+                if (list != null)
+                    foreach (string line in list.Split('\n').Skip(1))
+                    {
+                        string[] f = line.Trim().Split(new[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (f.Length >= 2 && f[1] == "device")
+                        {
+                            string model = f.Where(x => x.StartsWith("model:")).Select(x => x.Substring(6).Replace('_', ' ')).FirstOrDefault() ?? "";
+                            devs.Add(f[0] + (model.Length > 0 ? "  (" + model + ")" : ""));
+                        }
+                    }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        object keep = cboAssetDevice.SelectedItem;
+                        cboAssetDevice.Items.Clear();
+                        foreach (var d in devs) cboAssetDevice.Items.Add(d);
+                        int i = keep != null ? cboAssetDevice.Items.IndexOf(keep) : -1;
+                        if (cboAssetDevice.Items.Count > 0) cboAssetDevice.SelectedIndex = i >= 0 ? i : 0;
+                    });
+                }
+                catch { }
+            });
+        }
+
+        void PushRes()
+        {
+            if (cboAssetDevice.SelectedItem == null) { Feed("No device found (press Find devices)", FeedKind.Info); return; }
+            string serial = ((string)cboAssetDevice.SelectedItem).Split(' ')[0];
+            AssetRun("push-res " + serial, "Push res.zip to " + serial, r =>
+                Log("  " + (Convert.ToBoolean(Get(r, "pushed", false)) ? "copied; start the game to pick it up" : S(r, "note"))));
+        }
+
+        // One push at a time (the tool runs one command at a time); a failure stops the chain and is shown.
+        void PushEach(List<string> serials, int i)
+        {
+            if (i >= serials.Count) return;
+            AssetRun("push-res " + serials[i], "Push res.zip to " + serials[i], r =>
+            {
+                Log("  " + serials[i] + ": " + (Convert.ToBoolean(Get(r, "pushed", false)) ? "copied" : S(r, "note")));
+                PushEach(serials, i + 1);
+            });
+        }
+
+        void OfferPush()
+        {
+            if (cboAssetDevice.Items.Count == 0) { Log("  push res.zip to each device before it plays (Assets > Push res.zip)"); return; }
+            if (Ask2("res.zip changed. Push it to every connected device now?\n\n" + string.Join("\n", cboAssetDevice.Items.Cast<string>()) +
+                     "\n\nThis stops the game on each one.", "Assets"))
+                PushEach(cboAssetDevice.Items.Cast<string>().Select(d => d.Split(' ')[0]).ToList(), 0);
+        }
+
+        // ------------------------------------------------------------------ race teams (run 55)
+        // The sync service keeps teams in runtime\sync_data\state.json "race_teams"; this page reads
+        // /retr0/admin/race_teams and changes them through /retr0/admin/race_team (state.json is backed up to
+        // runtime\sync_data\backups\race_teams before every change). Games see a change the next time they open Race Teams.
+        readonly ThemedList lvRtTeams = new ThemedList(), lvRtMembers = new ThemedList(), lvRtPlayers = new ThemedList();
+        Card rtTeamsCard, rtMembersCard, rtPlayersCard; Hint rtDetail;
+        List<Dictionary<string, object>> rtTeams = new List<Dictionary<string, object>>(), rtPlayers = new List<Dictionary<string, object>>();
+        long rtMax = 20;
+
+        Page RaceTeamsPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Race Teams", "Teams the sync service keeps · runtime\\sync_data\\state.json · games see changes when they next open Race Teams"));
+
+            rtTeamsCard = new Card("Teams", "");
+            var f = rtTeamsCard.Add(Flow());
+            Btn(f, "Edit...", G.Edit, BtnKind.Primary, delegate { RtEdit(); });
+            Btn(f, "Delete team...", G.Delete, BtnKind.Normal, delegate { RtDelete(); });
+            Btn(f, "Refresh", G.Restart, BtnKind.Normal, delegate { LoadRaceTeams(); });
+            foreach (Control b in f.Controls) b.Margin = new Padding(0, 0, Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "ID", "Name", "Tag", "Type", "Leader", "Members", "Wall posts", "Created" })
+                lvRtTeams.Columns.Add(c, c == "Name" ? Ui.P(170) : c == "Leader" ? Ui.P(130) : c == "Created" ? Ui.P(120) : Ui.P(70),
+                                      c == "ID" || c == "Members" || c == "Wall posts" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvRtTeams.Height = Ui.P(26) * 6 + Ui.P(14);
+            lvRtTeams.SelectedIndexChanged += delegate { FillRtMembers(); };
+            lvRtTeams.DoubleClick += delegate { RtEdit(); };
+            Sortable(lvRtTeams);
+            rtTeamsCard.Add(lvRtTeams);
+            rtDetail = rtTeamsCard.Add(new Hint("Select a team to see its motto and description."));
+            p.AddRow(false, 12, rtTeamsCard);
+
+            rtMembersCard = new Card("Members", "of the selected team");
+            var mf = rtMembersCard.Add(Flow());
+            Btn(mf, "Make leader", G.Check, BtnKind.Normal, delegate { RtMember("leader"); });
+            Btn(mf, "Remove from team", G.Delete, BtnKind.Normal, delegate { RtMember("remove"); });
+            foreach (Control b in mf.Controls) b.Margin = new Padding(0, 0, Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "ID", "Player", "Role" })
+                lvRtMembers.Columns.Add(c, c == "Player" ? Ui.P(170) : Ui.P(70), c == "ID" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvRtMembers.Height = Ui.P(26) * 7 + Ui.P(14);
+            Sortable(lvRtMembers);
+            rtMembersCard.Add(lvRtMembers);
+            rtMembersCard.Add(new Hint("Removing the leader hands the team to the next member; removing the last member deletes the team."));
+
+            rtPlayersCard = new Card("Players", "every player with a Race Teams id");
+            var pf = rtPlayersCard.Add(Flow());
+            Btn(pf, "Add to selected team", G.Send, BtnKind.Primary, delegate { RtAdd(); });
+            foreach (Control b in pf.Controls) b.Margin = new Padding(0, 0, Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "ID", "Player", "Team" })
+                lvRtPlayers.Columns.Add(c, c == "ID" ? Ui.P(50) : Ui.P(160), c == "ID" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvRtPlayers.Height = Ui.P(26) * 7 + Ui.P(14);
+            lvRtPlayers.DoubleClick += delegate { RtAdd(); };
+            Sortable(lvRtPlayers);
+            rtPlayersCard.Add(lvRtPlayers);
+            rtPlayersCard.Add(new Hint("A player on another team is moved. Players get a Race Teams id the first time their game opens Race Teams."));
+            p.AddRow(false, 6, rtMembersCard, 6, rtPlayersCard);
+            return p;
+        }
+
+        void LoadRaceTeams()
+        {
+            AdminGet("race_teams", (data, err) =>
+            {
+                var d = D(data);
+                rtTeams = err != null ? new List<Dictionary<string, object>>() : A(Get(d, "teams", null)).Select(o => D(o)).ToList();
+                rtPlayers = err != null ? new List<Dictionary<string, object>>() : A(Get(d, "players", null)).Select(o => D(o)).ToList();
+                if (err == null && N(d, "max_members") > 0) rtMax = N(d, "max_members");
+                rtTeamsCard.SetNote(err != null ? "could not load: " + err : rtTeams.Count == 0 ? "no teams yet - create one in the game" : rtTeams.Count + " teams");
+                long keep = RtSelectedTeam();
+                lvRtTeams.BeginUpdate(); lvRtTeams.Items.Clear();
+                foreach (var t in rtTeams)
+                {
+                    var members = A(Get(t, "members", null)).Select(o => D(o)).ToList();
+                    long leader = N(t, "leader"), created = N(t, "created");
+                    string leaderName = members.Where(m => N(m, "id") == leader).Select(m => S(m, "name")).FirstOrDefault() ?? "";
+                    bool priv = Convert.ToBoolean(Get(t, "private", false));
+                    var it = Row(N(t, "id").ToString(), S(t, "name"), "[" + S(t, "tag") + "]", priv ? "Private" : "Public", leaderName,
+                                 members.Count + "/" + rtMax, N(t, "wall_posts").ToString(), created > 0 ? When(created) : "");
+                    it.SubItems[0].Tag = N(t, "id"); it.SubItems[5].Tag = (long)members.Count; it.SubItems[7].Tag = created;
+                    it.Tag = t;
+                    lvRtTeams.Items.Add(it);
+                    if (N(t, "id") == keep) it.Selected = true;
+                }
+                lvRtTeams.EndUpdate();
+                lvRtPlayers.BeginUpdate(); lvRtPlayers.Items.Clear();
+                foreach (var pl in rtPlayers)
+                {
+                    object team = Get(pl, "team", null);
+                    string tname = team == null ? "" : rtTeams.Where(t => N(t, "id") == Convert.ToInt64(team)).Select(t => S(t, "name") + " [" + S(t, "tag") + "]").FirstOrDefault() ?? "";
+                    var it = Row(N(pl, "id").ToString(), S(pl, "name"), tname);
+                    it.SubItems[0].Tag = N(pl, "id"); it.Tag = N(pl, "id");
+                    lvRtPlayers.Items.Add(it);
+                }
+                lvRtPlayers.EndUpdate();
+                FillRtMembers();
+            });
+        }
+
+        long RtSelectedTeam() { return lvRtTeams.SelectedItems.Count == 0 ? -1 : N((Dictionary<string, object>)lvRtTeams.SelectedItems[0].Tag, "id"); }
+
+        void FillRtMembers()
+        {
+            lvRtMembers.BeginUpdate(); lvRtMembers.Items.Clear();
+            if (lvRtTeams.SelectedItems.Count == 0)
+            {
+                rtDetail.Text = "Select a team to see its motto and description.";
+                rtMembersCard.SetNote("select a team");
+            }
+            else
+            {
+                var t = (Dictionary<string, object>)lvRtTeams.SelectedItems[0].Tag;
+                rtDetail.Text = "Motto: \"" + S(t, "motto") + "\"    Description: " + (S(t, "description").Length > 0 ? S(t, "description") : "(none)");
+                rtMembersCard.SetNote(S(t, "name") + " [" + S(t, "tag") + "]");
+                long leader = N(t, "leader");
+                foreach (var m in A(Get(t, "members", null)).Select(o => D(o)))
+                {
+                    var it = Row(N(m, "id").ToString(), S(m, "name"), N(m, "id") == leader ? "Leader" : "Member");
+                    it.SubItems[0].Tag = N(m, "id"); it.Tag = N(m, "id");
+                    lvRtMembers.Items.Add(it);
+                }
+            }
+            lvRtMembers.EndUpdate();
+            rtDetail.Invalidate();
+        }
+
+        // POST one change; returns true when the service accepted it (its refusal text is shown otherwise).
+        bool RtPost(string query, string what)
+        {
+            try
+            {
+                using (var wc = new WebClient { Encoding = Encoding.UTF8 }) wc.UploadString(AdminBase + "race_team?" + query, "");
+                Feed(what, FeedKind.Good);
+                return true;
+            }
+            catch (WebException e)
+            {
+                string why = e.Message;
+                if (e.Response != null)
+                    try { using (var sr = new StreamReader(e.Response.GetResponseStream(), Encoding.UTF8)) { string b = sr.ReadToEnd(); if (b.Length > 0) why = b; } } catch { }
+                else why += "  (is the server running with sync?)";
+                Log("! race teams: " + why);
+                MessageBox.Show(this, why, "Race Teams", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
+            finally { LoadRaceTeams(); }
+        }
+
+        void RtEdit()
+        {
+            if (lvRtTeams.SelectedItems.Count == 0) { Feed("Select a team first", FeedKind.Info); return; }
+            var t = (Dictionary<string, object>)lvRtTeams.SelectedItems[0].Tag;
+            using (var f = new Form
+            {
+                Text = "Edit team", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Ui.Body,
+                ClientSize = new Size(Ui.P(460), Ui.P(330)), BackColor = Theme.T.Card, ForeColor = Theme.T.Ink
+            })
+            {
+                int y = Ui.P(12);
+                Func<string, string, int, bool, TextBox> field = (label, value, max, multi) =>
+                {
+                    f.Controls.Add(new Label { Text = label, Location = new Point(Ui.P(14), y), AutoSize = true });
+                    var tb = new TextBox { Text = value, MaxLength = max, Multiline = multi, Location = new Point(Ui.P(120), y - Ui.P(3)),
+                                           Size = new Size(Ui.P(326), multi ? Ui.P(80) : Ui.P(24)), ScrollBars = multi ? ScrollBars.Vertical : ScrollBars.None,
+                                           BorderStyle = BorderStyle.FixedSingle, BackColor = Theme.T.Input, ForeColor = Theme.T.Ink };
+                    f.Controls.Add(tb);
+                    y += multi ? Ui.P(92) : Ui.P(36);
+                    return tb;
+                };
+                var name = field("Name", S(t, "name"), 32, false);
+                var tag = field("Tag", S(t, "tag"), 4, false);
+                var motto = field("Motto", S(t, "motto"), 200, false);
+                var desc = field("Description", S(t, "description"), 500, true);
+                var priv = new CheckBox { Text = "Private team (players need an invite)", Checked = Convert.ToBoolean(Get(t, "private", false)),
+                                          Location = new Point(Ui.P(120), y), AutoSize = true };
+                f.Controls.Add(priv);
+                var ok = new Button { Text = "Save", DialogResult = DialogResult.OK, Location = new Point(Ui.P(266), Ui.P(290)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(Ui.P(360), Ui.P(290)), Size = new Size(Ui.P(86), Ui.P(30)) };
+                f.Controls.AddRange(new Control[] { ok, cancel });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                if (f.ShowDialog(this) != DialogResult.OK) return;
+                RtPost("action=edit&team=" + N(t, "id") + "&name=" + Uri.EscapeDataString(name.Text) + "&tag=" + Uri.EscapeDataString(tag.Text) +
+                       "&motto=" + Uri.EscapeDataString(motto.Text) + "&description=" + Uri.EscapeDataString(desc.Text) + "&private=" + (priv.Checked ? "1" : "0"),
+                       "Saved team " + name.Text);
+            }
+        }
+
+        void RtDelete()
+        {
+            if (lvRtTeams.SelectedItems.Count == 0) { Feed("Select a team first", FeedKind.Info); return; }
+            var t = (Dictionary<string, object>)lvRtTeams.SelectedItems[0].Tag;
+            int n = A(Get(t, "members", null)).Count();
+            if (!Ask2("Delete team " + S(t, "name") + " [" + S(t, "tag") + "]?\n\nIts " + n + " member(s) will have no team. state.json is backed up first " +
+                      "(runtime\\sync_data\\backups\\race_teams).", "Race Teams")) return;
+            RtPost("action=delete&team=" + N(t, "id"), "Deleted team " + S(t, "name"));
+        }
+
+        void RtMember(string action)
+        {
+            if (lvRtTeams.SelectedItems.Count == 0 || lvRtMembers.SelectedItems.Count == 0) { Feed("Select a team and a member first", FeedKind.Info); return; }
+            long team = RtSelectedTeam(), member = (long)lvRtMembers.SelectedItems[0].Tag;
+            string who = lvRtMembers.SelectedItems[0].SubItems[1].Text;
+            if (action == "remove" && !Ask2("Remove " + who + " from the team?", "Race Teams")) return;
+            RtPost("action=" + action + "&team=" + team + "&member=" + member, action == "leader" ? who + " now leads the team" : "Removed " + who);
+        }
+
+        void RtAdd()
+        {
+            if (lvRtTeams.SelectedItems.Count == 0 || lvRtPlayers.SelectedItems.Count == 0) { Feed("Select a team and a player first", FeedKind.Info); return; }
+            long team = RtSelectedTeam(), member = (long)lvRtPlayers.SelectedItems[0].Tag;
+            string who = lvRtPlayers.SelectedItems[0].SubItems[1].Text, from = lvRtPlayers.SelectedItems[0].SubItems[2].Text;
+            if (from.Length > 0 && !Ask2("Move " + who + " from " + from + " to the selected team?", "Race Teams")) return;
+            RtPost("action=add&team=" + team + "&member=" + member, "Added " + who);
+        }
+
+        // ------------------------------------------------------------------ players & leaderboards
+        readonly ThemedList lvAllPlayers = new ThemedList(), lvTimes = new ThemedList(), lvRatings = new ThemedList();
+        readonly TextBox txtPlayerSearch = SearchBox();
+        readonly ThemedCombo cboTimesEvent = new ThemedCombo();
+        Card playersCard, timesCard, ratingsCard;
+        List<Dictionary<string, object>> adminPlayers = new List<Dictionary<string, object>>(), adminTimes = new List<Dictionary<string, object>>();
+
+        Page PlayersPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Players & leaderboards", "Players the sync service has seen · best race times · multiplayer ratings"));
+
+            playersCard = new Card("Players", "");
+            var f = playersCard.Add(Flow());
+            txtPlayerSearch.TextChanged += delegate { FillAdminPlayers(); };
+            var sb = new FieldBox("Search name, device or address", txtPlayerSearch, Ui.P(240));
+            f.Controls.Add(sb);
+            foreach (var b in new[] {
+                Btn(f, "Rename...", G.Edit, BtnKind.Primary, delegate { RenamePlayer(); }),
+                Btn(f, "Refresh", G.Restart, BtnKind.Normal, delegate { LoadPlayersPage(); }) })
+                b.Margin = new Padding(0, Math.Max(0, sb.Height - b.Height), Ui.P(8), Ui.P(8));
+            foreach (var c in new[] { "Player", "Device", "Address", "First seen", "Last seen", "Waiting gifts" })
+                lvAllPlayers.Columns.Add(c, c == "Player" ? Ui.P(140) : c == "Device" ? Ui.P(150) : c == "Waiting gifts" ? Ui.P(70) : c == "Address" ? Ui.P(110) : Ui.P(115),
+                                         c == "Waiting gifts" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvAllPlayers.Height = Ui.P(26) * 6 + Ui.P(14);
+            lvAllPlayers.DoubleClick += delegate { RenamePlayer(); };
+            Sortable(lvAllPlayers);
+            playersCard.Add(lvAllPlayers);
+            playersCard.Add(new Hint("A player is one game on one device. Rename sets the name the server shows on leaderboards and " +
+                                     "in gifts (the same as the player typing NAME yourname as a Racing Code)."));
+
+            ratingsCard = new Card("Multiplayer ratings", "mp_ratings.json · mp_names.json");
+            foreach (var c in new[] { "#", "Player", "Racing name", "Rating" })
+                lvRatings.Columns.Add(c, c == "#" ? Ui.P(30) : c == "Rating" ? Ui.P(60) : Ui.P(100),
+                                      c == "#" || c == "Rating" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            lvRatings.Height = Ui.P(26) * 6 + Ui.P(14);
+            Sortable(lvRatings);
+            ratingsCard.Add(lvRatings);
+            p.AddRow(false, 8, playersCard, 4, ratingsCard);
+
+            timesCard = new Card("Best times", "");
+            var tf = timesCard.Add(Flow());
+            cboTimesEvent.Width = Ui.P(220);
+            cboTimesEvent.SelectedIndexChanged += delegate { FillTimes(); };
+            tf.Controls.Add(new FieldBox("Event", cboTimesEvent, Ui.P(220)));
+            foreach (var c in new[] { "Event", "Rank", "Player", "Time", "Car", "PR", "Set" })
+                lvTimes.Columns.Add(c, c == "Car" ? Ui.P(240) : c == "Player" ? Ui.P(170) : c == "Set" ? Ui.P(140) : Ui.P(80),
+                                    c == "Rank" || c == "Time" || c == "PR" || c == "Event" ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            Sortable(lvTimes);
+            timesCard.Add(lvTimes); timesCard.FillRow = lvTimes; timesCard.FillMin = Ui.P(170);
+            timesCard.Add(new Hint("Each player's best time per event, as uploaded at the end of a race (the game's leaderboards read the same list)."));
+            p.AddRow(true, 12, timesCard);
+            return p;
+        }
+
+        void LoadPlayersPage()
+        {
+            AdminGet("players", (data, err) =>
+            {
+                adminPlayers = err != null ? new List<Dictionary<string, object>>() : A(data).Select(o => D(o)).ToList();
+                playersCard.SetNote(err != null ? "could not load: " + err : adminPlayers.Count + " players");
+                FillAdminPlayers();
+                LoadRatings();
+                AdminGet("times", (tdata, terr) =>
+                {
+                    adminTimes = terr != null ? new List<Dictionary<string, object>>() : A(tdata).Select(o => D(o)).ToList();
+                    timesCard.SetNote(terr != null ? "could not load: " + terr : adminTimes.Count == 0 ? "no times yet - finish a race to set one" : adminTimes.Count + " events");
+                    object keep = cboTimesEvent.SelectedItem;
+                    cboTimesEvent.Items.Clear();
+                    cboTimesEvent.Items.Add("All events");
+                    foreach (var ev in adminTimes) cboTimesEvent.Items.Add("Event " + N(ev, "event"));
+                    int idx = keep != null ? cboTimesEvent.Items.IndexOf(keep) : -1;
+                    cboTimesEvent.SelectedIndex = idx >= 0 ? idx : 0;
+                    FillTimes();
+                });
+            });
+        }
+
+        string PlayerName(string key)
+        {
+            foreach (var pl in adminPlayers)
+                if (S(pl, "key") == key) { string n = S(pl, "username"); return n.Length > 0 ? n : S(pl, "model") + " (no name)"; }
+            return key.Length > 6 ? "player " + key.Substring(0, 6) : key;
+        }
+
+        void FillAdminPlayers()
+        {
+            string q = txtPlayerSearch.Text.Trim().ToLowerInvariant();
+            lvAllPlayers.BeginUpdate(); lvAllPlayers.Items.Clear();
+            foreach (var pl in adminPlayers)
+            {
+                string name = S(pl, "username"), model = S(pl, "model"), addr = S(pl, "address");
+                if (q.Length > 0 && !(name + " " + model + " " + addr).ToLowerInvariant().Contains(q)) continue;
+                long first = N(pl, "first_seen"), last = N(pl, "last_seen");
+                var it = Row(name.Length > 0 ? name : "(no name)", model, addr, first > 0 ? When(first) : "",
+                             last > 0 ? Ago(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(last)) : "",
+                             N(pl, "pending_gifts").ToString());
+                it.SubItems[3].Tag = first; it.SubItems[4].Tag = -last;
+                it.Tag = S(pl, "key");
+                lvAllPlayers.Items.Add(it);
+            }
+            lvAllPlayers.EndUpdate();
+        }
+
+        void RenamePlayer()
+        {
+            if (lvAllPlayers.SelectedItems.Count == 0) { Feed("Select a player first", FeedKind.Info); return; }
+            string key = (string)lvAllPlayers.SelectedItems[0].Tag;
+            string cur = PlayerName(key);
+            string name = Prompt("Rename player", "New name for " + cur + " (1-32 letters, digits, spaces, - _ .):", cur.EndsWith("(no name)") ? "" : cur);
+            if (name == null) return;
+            name = name.Trim();
+            if (name.Length == 0 || name.Length > 32 || !Regex.IsMatch(name, @"^[\p{L}\p{N} _.\-]+$"))
+            {
+                MessageBox.Show(this, "Use 1-32 letters, digits, spaces, - _ or .", "Rename player", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                using (var wc = new WebClient { Encoding = Encoding.UTF8 })
+                    wc.UploadString(AdminBase + "username?to=" + Uri.EscapeDataString(key) + "&name=" + Uri.EscapeDataString(name), "");
+                Feed("Renamed " + cur + " to " + name, FeedKind.Good);
+            }
+            catch (WebException e)
+            {
+                Log("! rename refused: " + e.Message + (e.Response == null ? "  (is the server running with sync?)" : ""));
+                Feed("Rename refused", FeedKind.Bad);
+            }
+            LoadPlayersPage();
+        }
+
+        void FillTimes()
+        {
+            int sel = cboTimesEvent.SelectedIndex;
+            lvTimes.BeginUpdate(); lvTimes.Items.Clear();
+            for (int i = 0; i < adminTimes.Count; i++)
+            {
+                if (sel > 0 && sel - 1 != i) continue;
+                var ev = adminTimes[i];
+                foreach (var r in A(Get(ev, "rows", null)).Select(o => D(o)))
+                {
+                    long ms = N(r, "ms"), at = N(r, "at");
+                    string car = S(r, "car_name"); if (car.Length == 0) car = CarName(N(r, "car"));
+                    double pr = 0; try { pr = Convert.ToDouble(Get(r, "pr", 0)); } catch { }
+                    var it = Row(N(ev, "event").ToString(), N(r, "rank").ToString(), PlayerName(S(r, "player")), RaceTime(ms), car,
+                                 pr > 0 ? pr.ToString("0.00") : "", at > 0 ? When(at) : "");
+                    it.SubItems[3].Tag = ms; it.SubItems[6].Tag = at;
+                    lvTimes.Items.Add(it);
+                }
+            }
+            lvTimes.EndUpdate();
+        }
+
+        void LoadRatings()
+        {
+            var ratings = D(ReadJsonFile(SyncData("mp_ratings.json")));
+            var names = D(ReadJsonFile(SyncData("mp_names.json")));
+            lvRatings.BeginUpdate(); lvRatings.Items.Clear();
+            int rank = 0;
+            foreach (var kv in ratings.OrderByDescending(kv => { try { return Convert.ToInt64(kv.Value); } catch { return 0L; } }))
+            {
+                object rn; names.TryGetValue(kv.Key, out rn);
+                long r = 0; try { r = Convert.ToInt64(kv.Value); } catch { }
+                lvRatings.Items.Add(Row((++rank).ToString(), PlayerName(kv.Key), Convert.ToString(rn ?? ""), r.ToString()));
+            }
+            lvRatings.EndUpdate();
+            ratingsCard.SetNote(rank == 0 ? "no multiplayer races yet" : rank + " players");
+        }
+
+        // ------------------------------------------------------------------ server settings
+        // config\panel.json (owned by this panel): environment switches passed to the services when this panel
+        // starts or restarts them. Services started some other way (retr0_server.cmd by hand) use their defaults.
+        readonly NumericUpDown numPackSales = new NumericUpDown(), numRecSales = new NumericUpDown();
+        readonly ThemedList lvVars = new ThemedList(), lvRecDefaults = new ThemedList(), lvIps = new ThemedList();
+        Hint varsHint, envHint;
+        static readonly string[] PanelEnvKeys = { "RETR0_PACK_SALES", "RETR0_REC_SALES" };
+        static readonly string[,] RecDefaults =
+        {
+            { "RecPacksEnabled", "1", "rec packs are offered" },
+            { "RecPacksMaxCurrentOffers", "3", "offers shown at once" },
+            { "RecPackMaxPotentialOffers", "25", "offers the game picks from" },
+            { "RecPacksOfferTimeout", "28800", "seconds an offer lasts (8 hours)" },
+            { "RecPacksKeepOfferUntilSold", "1", "an offer stays until bought" },
+            { "RecPackStreamTriggerPercent", "15", "progress (%) that triggers a new offer" },
+        };
+        string PanelJsonPath { get { return Path.Combine(root, "config", "panel.json"); } }
+
+        Dictionary<string, string> PanelEnv()
+        {
+            var env = new Dictionary<string, string>();
+            var d = D(Get(D(ReadJsonFile(PanelJsonPath)), "env", null));
+            foreach (var k in PanelEnvKeys)
+            {
+                object v;
+                if (d.TryGetValue(k, out v) && v != null && Regex.IsMatch(Convert.ToString(v), @"^\d{1,3}$")) env[k] = Convert.ToString(v);
+            }
+            return env;
+        }
+
+        Page SettingsPage()
+        {
+            var p = new Page();
+            p.AddRow(false, 12, new PageTitle("Server settings", "Switches this panel passes to the services · config\\panel.json"));
+
+            var env = new Card("Sales switches", "apply on Start / Restart from this panel");
+            var f = env.Add(Flow());
+            AddField(f, "Pack sales", numPackSales, 40);
+            AddField(f, "Rec sales", numRecSales, 33);
+            var cur = PanelEnv(); string v;
+            numPackSales.Value = cur.TryGetValue("RETR0_PACK_SALES", out v) ? Math.Min(40, int.Parse(v)) : 40;
+            numRecSales.Value = cur.TryGetValue("RETR0_REC_SALES", out v) ? Math.Min(33, int.Parse(v)) : 0;
+            var f2 = env.Add(Flow());
+            Btn(f2, "Save", G.Check, BtnKind.Primary, delegate { SavePanelEnv(); });
+            Btn(f2, "Save and restart server", G.Restart, BtnKind.Normal, delegate { if (SavePanelEnv()) ServerCommand("restart" + SyncArg(), "Restart server"); });
+            Btn(f2, "Defaults", G.Undo, BtnKind.Normal, delegate { numPackSales.Value = 40; numRecSales.Value = 0; });
+            envHint = env.Add(new Hint(""));
+            UpdateEnvHint();
+
+            var net = new Card("Network", "for LAN mode");
+            foreach (var c in new[] { "Address", "Adapter" }) lvIps.Columns.Add(c, c == "Address" ? Ui.P(120) : Ui.P(150));
+            lvIps.Height = Ui.P(26) * 4 + Ui.P(14);
+            net.Add(lvIps);
+            var nf = net.Add(Flow());
+            Btn(nf, "Refresh", G.Restart, BtnKind.Chip, delegate { LoadIps(); });
+            Btn(nf, "Copy address", G.Copy, BtnKind.Chip, delegate
+            {
+                var it = lvIps.SelectedItems.Count > 0 ? lvIps.SelectedItems[0] : lvIps.Items.Count > 0 ? lvIps.Items[0] : null;
+                if (it != null) try { Clipboard.SetText(it.Text); Feed("Copied " + it.Text, FeedKind.Info); } catch { }
+            });
+            net.Add(new Hint("LAN mode (Server page) lets phones and tablets on your home network reach this PC. They use the PC's " +
+                             "Wi-Fi or Ethernet address listed here."));
+            p.AddRow(false, 7, env, 5, net);
+
+            var vars = new Card("Server variables", "read-only");
+            foreach (var c in new[] { "Name", "Value" }) lvVars.Columns.Add(c, c == "Name" ? Ui.P(200) : Ui.P(120));
+            lvVars.Height = Ui.P(26) * 4 + Ui.P(14);
+            vars.Add(lvVars);
+            varsHint = vars.Add(new Hint("Not loaded yet."));
+            Btn(vars.Add(Flow()), "Refresh", G.Restart, BtnKind.Chip, delegate { LoadServerVars(); });
+
+            var defs = new Card("Rec pack defaults", "the game's built-in values, for reference");
+            foreach (var c in new[] { "Variable", "Default", "Meaning" })
+                lvRecDefaults.Columns.Add(c, c == "Variable" ? Ui.P(220) : c == "Default" ? Ui.P(70) : Ui.P(200));
+            for (int i = 0; i < RecDefaults.GetLength(0); i++) lvRecDefaults.Items.Add(Row(RecDefaults[i, 0], RecDefaults[i, 1], RecDefaults[i, 2]));
+            defs.Add(lvRecDefaults); defs.FillRow = lvRecDefaults; defs.FillMin = Ui.P(190);
+            p.AddRow(true, 5, vars, 7, defs);
+            return p;
+        }
+
+        void UpdateEnvHint()
+        {
+            var cur = PanelEnv();
+            envHint.Text = (cur.Count == 0 ? "Saved: nothing (the services use their defaults: 40 pack sales, rec sales off)."
+                                           : "Saved: " + string.Join(", ", cur.Select(kv => kv.Key + "=" + kv.Value)) + ".") +
+                           " Pack sales per week (RETR0_PACK_SALES, 0-40; 0 turns them off) and rec pack sales per week (RETR0_REC_SALES, 0-33). Rec pack sales are experimental (the store did not show them in testing).";
+        }
+
+        bool SavePanelEnv()
+        {
+            numStoreSales.Value = numPackSales.Value;
+            try
+            {
+                var d = D(ReadJsonFile(PanelJsonPath));
+                d["env"] = new Dictionary<string, object> { { "RETR0_PACK_SALES", ((int)numPackSales.Value).ToString() },
+                                                            { "RETR0_REC_SALES", ((int)numRecSales.Value).ToString() } };
+                Directory.CreateDirectory(Path.GetDirectoryName(PanelJsonPath));
+                string tmp = PanelJsonPath + ".tmp";
+                File.WriteAllText(tmp, Json.Serialize(d), new UTF8Encoding(false));
+                if (File.Exists(PanelJsonPath)) File.Replace(tmp, PanelJsonPath, PanelJsonPath + ".bak"); else File.Move(tmp, PanelJsonPath);
+                Feed("Saved server settings (apply on the next Start / Restart)", FeedKind.Good);
+                UpdateEnvHint();
+                return true;
+            }
+            catch (Exception e) { Log("! could not save config\\panel.json: " + e.Message); Feed("Could not save settings", FeedKind.Bad); return false; }
+        }
+
+        void LoadServerVars()
+        {
+            AdminGet("server_variables", (data, err) =>
+            {
+                lvVars.BeginUpdate(); lvVars.Items.Clear();
+                var d = D(data);
+                foreach (var kv in d.OrderBy(kv => kv.Key)) lvVars.Items.Add(Row(kv.Key, Convert.ToString(kv.Value)));
+                lvVars.EndUpdate();
+                varsHint.Text = err != null ? "Could not load: " + err + "."
+                              : d.Count == 0 ? "None set: the game uses its built-in defaults (see the table on the right)."
+                              : d.Count + " variables sent to the game at sync.";
+            });
+        }
+
+        void LoadIps()
+        {
+            lvIps.BeginUpdate(); lvIps.Items.Clear();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                            lvIps.Items.Add(Row(ua.Address.ToString(), ni.Name));
+                }
+            }
+            catch (Exception e) { Log("! network list: " + e.Message); }
+            lvIps.EndUpdate();
+        }
+
+        // ------------------------------------------------------------------ overview: store & players card
+        StateLine ovStore; Hint ovStoreHint;
+
+        Card OverviewStoreCard()
+        {
+            var c = new Card("Store & players", null);
+            ovStore = c.Add(new StateLine());
+            ovStoreHint = c.Add(new Hint("Players seen in the last 24 h: … · Rec pack sales: …"));
+            var f = c.Add(Flow());
+            Btn(f, "Store & sales", G.Info, BtnKind.Normal, delegate { ShowPage("st"); });
+            Btn(f, "Players", G.Devices, BtnKind.Normal, delegate { ShowPage("pl"); });
+            return c;
+        }
+
+        void UpdateOverviewStore()
+        {
+            if (ovStore == null) return;
+            if (lastSales == null) ovStore.Set(Theme.T.Mut, "Sales unknown", "start the server With sync");
+            else
+            {
+                int n = A(Get(lastSales, "sales", null)).Count();
+                ovStore.Set(n > 0 ? Theme.T.Ok : Theme.T.Warn, n + " pack sales", "until " + UnixDate(N(lastSales, "end")) + " UTC");
+            }
+            long day = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds - 86400;
+            int seen = players.Count(pl => pl.LastSeen >= day);
+            int rec = lastSales == null ? 0 : A(Get(lastSales, "rec_sales", null)).Count();
+            ovStoreHint.Text = "Players seen in the last 24 h: " + seen + " · Rec pack sales: " + (lastSales == null ? "unknown" : rec > 0 ? "on (" + rec + ")" : "off");
         }
 
         Page FilesPage()
@@ -1690,7 +4242,8 @@ namespace Retr0
             foreach (var s in svcs)
             {
                 int pid = AlivePid(s.Key);
-                bool on = pid > 0 && (s.Key == "dns" ? udp.Contains(53) : tcp.Contains(s.Key == "cdn" ? 8780 : 8781));
+                bool on = pid > 0 && (s.Key == "dns" ? udp.Contains(53) : s.Key == "mp" ? udp.Contains(60000)
+                                                          : tcp.Contains(s.Key == "cdn" ? 8780 : 8781));
                 if (on && (!s.On || s.Pid != pid))
                 {
                     s.Since = DateTime.Now;
@@ -1716,9 +4269,25 @@ namespace Retr0
                 adbBusy = true;
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string state = RunCapture("adb", "get-state", 3000);
-                    bool ok = state != null && state.Trim() == "device";
-                    string text = state == null ? "no adb / no device" : state.Trim().Length == 0 ? "no device" : state.Trim();
+                    // `adb get-state` fails when a phone and the emulator are both connected ("more than one
+                    // device"), so read `adb devices` and prefer the emulator. With several devices, point this
+                    // process's ANDROID_SERIAL at it so client.cmd and the save tools started from here use it too.
+                    string list = RunCapture("adb", "devices", 3000);
+                    var ready = new List<string>();
+                    if (list != null)
+                        foreach (string line in list.Split('\n').Skip(1))
+                        {
+                            string[] f = line.Trim().Split(new[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (f.Length >= 2 && f[1] == "device") ready.Add(f[0]);
+                        }
+                    string emu = ready.FirstOrDefault(d => d.StartsWith("emulator-"));
+                    if (ready.Count > 1 && emu != null && string.IsNullOrEmpty(userSerial))
+                        Environment.SetEnvironmentVariable("ANDROID_SERIAL", emu);
+                    bool ok = emu != null || ready.Count == 1;
+                    string text = list == null ? "no adb / no device"
+                        : emu != null ? (ready.Count > 1 ? "device (" + emu + ", " + (ready.Count - 1) + " other)" : "device")
+                        : ready.Count == 1 ? "device (" + ready[0] + ")"
+                        : ready.Count > 1 ? "several devices, no emulator" : "no device";
                     try { BeginInvoke((Action)delegate { SetEmulator(ok, text); }); } catch { }
                     adbBusy = false;
                 });
@@ -1832,7 +4401,7 @@ namespace Retr0
 
             header.Known = statusKnown; header.EmuKnown = emuKnown;
             header.Lights[0] = dns; header.Lights[1] = cdn; header.Lights[2] = sync; header.Lights[3] = emuOn;
-            string missing = string.Join(", ", svcs.Where(s => !s.On).Select(s => s.Short));
+            string missing = string.Join(", ", svcs.Where(s => !s.On && (s.Key != "mp" || sync)).Select(s => s.Short));
             if (!statusKnown) { header.PillText = "Checking…"; header.PillDetail = ""; header.PillColor = t.Dim; }
             else if (running) { header.PillText = "Server running"; header.PillDetail = "· up " + up + (sync ? " · with sync" : " · without sync") + (lanOn ? " · LAN " + lanIps : ""); header.PillColor = t.Ok; }
             else if (any) { header.PillText = "Server partly running"; header.PillDetail = "· not running: " + missing; header.PillColor = t.Warn; }
@@ -1858,6 +4427,17 @@ namespace Retr0
                 if (it.SubItems[1].Text != state) it.SubItems[1].Text = state;
                 if (it.SubItems[3].Text != pid) it.SubItems[3].Text = pid;
                 if (it.SubItems[4].Text != upSince) it.SubItems[4].Text = upSince;
+            }
+            {   // multiplayer row (not a tile)
+                var s = svcs[3]; var it = lvServices.Items[3];
+                string state = !statusKnown ? "…" : s.On ? "running" : sync ? "stopped" : "off (no sync)";
+                if (it.SubItems[1].Text != state) it.SubItems[1].Text = state;
+                it.SubItems[3].Text = s.On ? s.Pid.ToString() : "—";
+                it.SubItems[4].Text = s.On ? s.Since.ToString("HH:mm") : "—";
+                if (mpState != null)
+                    mpState.Text = !statusKnown ? "Checking…" : s.On
+                        ? "Running since " + s.Since.ToString("HH:mm") + " · pid " + s.Pid + " · UDP 60000 (master), 60001 (game), 60002 (lobby)" + (lanOn ? " · LAN " + lanIps : " · this PC only")
+                        : sync ? "Stopped. Restart the server to start it." : "Off: multiplayer runs only With sync. Turn on With sync on the Server page, then Restart.";
             }
             tiles.On[3] = emuOn; tiles.Detail[3] = emuKnown ? "adb: " + emuState : "checking…";
             tiles.Invalidate();
@@ -1901,6 +4481,9 @@ namespace Retr0
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
+            // Server settings page (config\panel.json): switches for the services this panel starts.
+            if (serverScript)
+                foreach (var kv in PanelEnv()) { psi.EnvironmentVariables[kv.Key] = kv.Value; Log("  " + kv.Key + "=" + kv.Value); }
             try
             {
                 var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -1985,12 +4568,21 @@ namespace Retr0
             if (query.Count == 0) { MessageBox.Show(this, "Enter an amount or a car id first.", "Custom gift"); return; }
             if (txtMessage.Text.Trim().Length > 0) query.Add("message=" + Uri.EscapeDataString(txtMessage.Text.Trim()));
             if (MessageBox.Show(this, "Send " + string.Join(", ", parts) + "?\n\nCredited at once with a RETR0 popup the next " +
-                "time the game starts.", "Custom gift", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                "time the game starts.\n\nTo: " + Target().Label, "Custom gift", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             PostGift(string.Join("&", query), string.Join(", ", parts));
+        }
+
+        TargetItem Target()
+        {
+            string name = txtTargetName.Text.Trim();
+            if (name.Length > 0) return new TargetItem { Query = "&to_name=" + Uri.EscapeDataString(name), Label = "the player named \"" + name + "\"" };
+            return cboTarget.SelectedItem as TargetItem ?? new TargetItem { Query = "", Label = "the first game that connects" };
         }
 
         void PostGift(string query, string what)
         {
+            var target = Target();
+            query += target.Query; what += " to " + target.Label;
             Log("");
             Log("> Send gift: " + what);
             try
@@ -2014,7 +4606,7 @@ namespace Retr0
         {
             var p = (Product)cboProduct.SelectedItem;
             if (MessageBox.Show(this, string.Format("Send {0:N0} {1} (product {2})?\n\nThe game receives it the next time it " +
-                "starts. Gold: claim it from Notifications. R$/M$: credited at once with a popup.", p.Amount, p.Currency, p.Id),
+                "starts. Gold: claim it from Notifications. R$/M$: credited at once with a popup.\n\nTo: " + Target().Label, p.Amount, p.Currency, p.Id),
                 "Send gift", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             PostGift("product=" + p.Id, string.Format("{0:N0} {1} (product {2})", p.Amount, p.Currency, p.Id));
         }
@@ -2045,6 +4637,26 @@ namespace Retr0
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var sr = new StreamReader(fs)) json = sr.ReadToEnd();
                 var state = (Dictionary<string, object>)new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json);
+                var prow = new List<PlayerRow>();
+                object playersObj;
+                if (state.TryGetValue("players", out playersObj) && playersObj is Dictionary<string, object>)
+                    foreach (var kv in (Dictionary<string, object>)playersObj)
+                    {
+                        var pv = (Dictionary<string, object>)kv.Value;
+                        prow.Add(new PlayerRow
+                        {
+                            Key = kv.Key, Name = Convert.ToString(Get(pv, "username", "")), Model = Convert.ToString(Get(pv, "model", "")),
+                            Address = Convert.ToString(Get(pv, "address", "")), LastSeen = Convert.ToInt64(Get(pv, "last_seen", 0))
+                        });
+                    }
+                object gl;
+                if (state.TryGetValue("gifts", out gl) && ((Dictionary<string, object>)gl).ContainsKey("pending"))
+                    foreach (Dictionary<string, object> g in (IEnumerable)((Dictionary<string, object>)gl)["pending"])
+                    {
+                        string t = Convert.ToString(Get(g, "target", ""));
+                        foreach (var pr in prow) if (pr.Key == t) pr.Waiting++;
+                    }
+                players = prow.OrderByDescending(x => x.LastSeen).ToList();
                 object giftsObj;
                 if (state.TryGetValue("gifts", out giftsObj))
                 {
@@ -2071,7 +4683,8 @@ namespace Retr0
                                 : Convert.ToString(Get(g, "metadata", "")).Split(new[] { ", displayImage" }, StringSplitOptions.None)[0],
                             Queued = When(Get(g, "queued", null)),
                             Delivered = When(Get(g, "claimed", null)),
-                            Note = Convert.ToString(Get(g, "source", "")) + (note.Length > 0 ? " - " + note : "")
+                            Note = "to " + PlayerLabel(Convert.ToString(Get(g, "target", "")), Convert.ToString(Get(g, "claimed_by", ""))) +
+                                   " · " + Convert.ToString(Get(g, "source", "")) + (note.Length > 0 ? " - " + note : "")
                         });
                     }
                 }
@@ -2091,6 +4704,153 @@ namespace Retr0
             giftSeen = rows.ToDictionary(g => g.Id, g => g.Status);
             gifts = rows;
             PopulateGifts();
+            PopulatePlayers();
+        }
+
+        string PlayerLabel(string key, string claimedBy)
+        {
+            if (string.IsNullOrEmpty(key))
+                return string.IsNullOrEmpty(claimedBy) ? "first game" : "first game (" + PlayerLabel(claimedBy, "") + ")";
+            var p = players.FirstOrDefault(x => x.Key == key);
+            if (p == null) return "player " + key;
+            return p.Name.Length > 0 ? p.Name : (p.Model.Length > 0 ? p.Model : "player " + key) + (p.Address.Length > 0 ? " @ " + p.Address : "");
+        }
+
+        void PopulatePlayers()
+        {
+            lvPlayers.BeginUpdate();
+            lvPlayers.Items.Clear();
+            foreach (var p in players)
+            {
+                var it = new ListViewItem(p.Name.Length > 0 ? p.Name : "(no name yet)");
+                it.SubItems.Add(p.Model);
+                it.SubItems.Add(p.Address);
+                it.SubItems.Add(When(p.LastSeen));
+                it.SubItems.Add(p.Waiting.ToString());
+                it.Tag = p.Key;
+                if (p.Name.Length == 0) it.ForeColor = Theme.T.Mut;
+                lvPlayers.Items.Add(it);
+            }
+            lvPlayers.EndUpdate();
+
+            string keep = cboTarget.SelectedItem is TargetItem ? ((TargetItem)cboTarget.SelectedItem).Query : null;
+            cboTarget.BeginUpdate();
+            cboTarget.Items.Clear();
+            cboTarget.Items.Add(new TargetItem { Query = "&to=all", Label = "Everyone (" + players.Count + " player" + (players.Count == 1 ? "" : "s") + ", one copy each)" });
+            cboTarget.Items.Add(new TargetItem { Query = "", Label = "The first game that connects (old behaviour)" });
+            foreach (var p in players)
+                cboTarget.Items.Add(new TargetItem { Query = "&to=" + p.Key, Label = PlayerLabel(p.Key, "") + (p.Name.Length > 0 ? " · " + p.Model : "") });
+            int idx = 0;
+            for (int i = 0; i < cboTarget.Items.Count; i++) if (((TargetItem)cboTarget.Items[i]).Query == keep) idx = i;
+            if (keep == null && players.Count == 1) idx = 2;          // only one player: send to them by default
+            if (players.Count == 0 && keep == null) idx = 1;
+            cboTarget.SelectedIndex = Math.Min(idx, cboTarget.Items.Count - 1);
+            cboTarget.EndUpdate();
+        }
+
+        // ---- car picker: the list comes from runtime\sync_data\cars.json (tools: services\local_service\car_catalogue.py) ----
+        string CarsPath { get { return Path.Combine(root, @"runtime\sync_data\cars.json"); } }
+
+        void ChooseCars()
+        {
+            if (!File.Exists(CarsPath))
+            {
+                if (MessageBox.Show(this, "The car list has not been built yet.\n\nBuild it now from the game's car files on the " +
+                    "emulator? (Only file names are read.)", "Choose cars", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    BuildCarList(true);
+                return;
+            }
+            List<Dictionary<string, object>> cars;
+            try
+            {
+                var doc = (Dictionary<string, object>)new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(CarsPath));
+                cars = ((object[])doc["cars"]).Cast<Dictionary<string, object>>().ToList();
+            }
+            catch (Exception e) { MessageBox.Show(this, "Could not read the car list: " + e.Message, "Choose cars"); return; }
+
+            var chosen = new HashSet<int>();
+            foreach (var s in txtCars.Text.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            { int id; if (int.TryParse(s.Trim(), out id)) chosen.Add(id); }
+
+            using (var f = new Form
+            {
+                Text = "Choose cars (" + cars.Count + " in your game)", StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false,
+                MinimizeBox = false, Font = Ui.Body, ClientSize = new Size(Ui.P(620), Ui.P(560)), BackColor = Theme.T.Card, ForeColor = Theme.T.Ink
+            })
+            {
+                var search = new TextBox { Location = new Point(Ui.P(12), Ui.P(12)), Width = Ui.P(380), BorderStyle = BorderStyle.FixedSingle,
+                                           BackColor = Theme.T.Input, ForeColor = Theme.T.Ink };
+                var count = new Label { Location = new Point(Ui.P(404), Ui.P(14)), AutoSize = true, ForeColor = Theme.T.Mut };
+                var list = new ListView { Location = new Point(Ui.P(12), Ui.P(46)), Size = new Size(Ui.P(596), Ui.P(452)), View = View.Details,
+                                          CheckBoxes = true, FullRowSelect = true, HideSelection = false, BackColor = Theme.T.Card, ForeColor = Theme.T.Ink,
+                                          Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+                list.Columns.Add("Id", Ui.P(60), HorizontalAlignment.Right);
+                list.Columns.Add("Car", Ui.P(500));
+                var ok = new Button { Text = "Use selected", DialogResult = DialogResult.OK, Size = new Size(Ui.P(120), Ui.P(32)),
+                                      Location = new Point(Ui.P(352), Ui.P(512)), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Size = new Size(Ui.P(120), Ui.P(32)),
+                                          Location = new Point(Ui.P(488), Ui.P(512)), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+                var rebuild = new Button { Text = "Rebuild list", Size = new Size(Ui.P(120), Ui.P(32)), Location = new Point(Ui.P(12), Ui.P(512)),
+                                           Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
+                rebuild.Click += delegate { f.DialogResult = DialogResult.Retry; };
+                bool filling = false;
+                Action fill = delegate
+                {
+                    filling = true;
+                    string q = search.Text.Trim().ToLowerInvariant();
+                    list.BeginUpdate(); list.Items.Clear();
+                    foreach (var c in cars)
+                    {
+                        int id = Convert.ToInt32(c["id"]); string name = Convert.ToString(c["name"]);
+                        if (q.Length > 0 && name.ToLowerInvariant().IndexOf(q, StringComparison.Ordinal) < 0 && id.ToString() != q) continue;
+                        var it = new ListViewItem(id.ToString()) { Tag = id, Checked = chosen.Contains(id) };
+                        it.SubItems.Add(name);
+                        list.Items.Add(it);
+                    }
+                    list.EndUpdate();
+                    count.Text = list.Items.Count + " shown · " + chosen.Count + " chosen";
+                    filling = false;
+                };
+                list.ItemChecked += (s, e) =>
+                {
+                    if (filling) return;
+                    int id = (int)e.Item.Tag;
+                    if (e.Item.Checked) chosen.Add(id); else chosen.Remove(id);
+                    count.Text = list.Items.Count + " shown · " + chosen.Count + " chosen";
+                };
+                search.TextChanged += delegate { fill(); };
+                f.Controls.AddRange(new Control[] { search, count, list, ok, cancel, rebuild });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                fill();
+                var r = f.ShowDialog(this);
+                if (r == DialogResult.Retry) { BuildCarList(true); return; }
+                if (r != DialogResult.OK) return;
+                if (chosen.Count > 20) { MessageBox.Show(this, "Choose at most 20 cars per gift.", "Choose cars"); return; }
+                txtCars.Text = string.Join(", ", chosen.OrderBy(x => x));
+            }
+        }
+
+        void BuildCarList(bool openAfter)
+        {
+            string py = Path.Combine(root, @"python\Scripts\python.exe");
+            string tool = Path.Combine(root, @"services\local_service\car_catalogue.py");
+            Log(""); Log("> Build car list from the emulator   [" + DateTime.Now.ToString("HH:mm:ss") + "]");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string outp = RunCapture(py, "-I " + Q(tool) + " --out " + Q(CarsPath) + " --from-device", 90000) ?? "";
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        bool ok = outp.Contains("\"ok\": true");
+                        Log((ok ? "  " : "! ") + outp.Trim());
+                        Feed(ok ? "Car list built" : "Car list failed", ok ? FeedKind.Good : FeedKind.Bad);
+                        if (ok && openAfter) ChooseCars();
+                        else if (!ok) MessageBox.Show(this, "Could not build the car list. Is the emulator running with the game installed?\n\n" + outp.Trim(), "Choose cars");
+                    });
+                }
+                catch { }
+            });
         }
 
         static ListViewItem GiftItem(GiftRow g, bool full)
@@ -2158,6 +4918,8 @@ namespace Retr0
             { @"retr0_server.cmd", "wrapper the panel uses for retr0_server.ps1" },
             { @"client.ps1", "client on the emulator: apply, restore, play, ui-text, fix-reboot" },
             { @"client.cmd", "wrapper the panel uses for client.ps1" },
+            { @"phone.ps1", "real phone/tablet on USB: status, setup, undo (LAN client, hosts, res.zip)" },
+            { @"phone.cmd", "wrapper the panel uses for phone.ps1" },
             { @"tools\retr0_gui_patch.py", "username button text (client.ps1 ui-text)" },
             { @"config\rules_cdn_sync.json", "cdn routing rules (with sync)" },
             { @"config\rules_cdn.json", "cdn routing rules (assets only)" },
@@ -2167,7 +4929,7 @@ namespace Retr0
         {
             fileRows.Clear();
             var files = new List<string>();
-            foreach (var f in new[] { "retr0_server.ps1", "retr0_server.cmd", "client.ps1", "client.cmd", "play.cmd", "OVERVIEW.md", "README.md" })
+            foreach (var f in new[] { "retr0_server.ps1", "retr0_server.cmd", "client.ps1", "client.cmd", "phone.ps1", "phone.cmd", "play.cmd", "OVERVIEW.md", "README.md" })
                 if (File.Exists(Path.Combine(root, f))) files.Add(f);
             foreach (var d in new[] { "services", "tools", "config" })
             {

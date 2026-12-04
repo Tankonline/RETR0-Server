@@ -5,6 +5,33 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- **Online Multiplayer** (runs 47–57): tournament schedule (one shared track, car group and laps for every
+  league), StartMatch / FinishedMatch, RETR0 ratings (multi-player Elo per player, shown on the multiplayer card),
+  pending-match confirmation, and a multiplayer UDP server (`server/services/mp_udp_logger.py`: master, game and
+  room ports 60000–60002) that relays race traffic between players. Two-device races (emulator vs tablet over
+  Wi-Fi) start, run and finish. Latest fixes (not yet checked in a two-device race): reliable messages are re-sent
+  until acknowledged, position updates use the unreliable channel like the game does, the emulator's loopback flows
+  are warmed up and kept alive (Windows drops the first packet of a new loopback flow), and the FinishedMatch reply
+  is held until every player has reported (an empty early reply left the first finisher's header on "DNF").
+- **Weekly Time Trial** (run 46): events, Drive, reward groups and leaderboard (`wtt_events.py`, `wtt_publish.py`).
+- **Store**: server-defined sales (pack sales per week, `RETR0_PACK_SALES`), recommended/VIP packs
+  (`pack_catalogue.py`), car catalogue from the user's own game files (`car_catalogue.py`, file names only).
+- **Race Teams** (run 54): landing page, name check, create, info and members; admin edit/move/leader/delete.
+- **Cloud Save backups** (runs 56–57): in-game backup and restore against the local server, per player, with an
+  admin copy between players.
+- **Asset replacement** (run 55): `asset_tool.py` swaps a CDN file for an edited one, keeping the original.
+- **Save editor** (`server/tools/save_editor/`): reads and edits a device save; the key is read from the user's own
+  `libRealRacing3.so` / APK at run time and is not part of this repository.
+- `phone.ps1` / `phone.cmd`: set up, check and undo a device over adb (LAN client, hosts, saves backup/import).
+- **Control panel**: pages for Multiplayer, Phone & tablet, Store & sales, Store grants, Players, Server settings,
+  Race Teams, Assets, Cloud saves and the save editor; sidebar groups.
+
+### Fixed
+- Leaderboard rows no longer show "[]" for players without a team (run 46).
+
 ## [0.3.0] - 2026-11-25
 
 ### Added
@@ -70,7 +97,8 @@ First public release.
   fields). Without it the client misread every non-empty reply ("Connection error"; likely the cause of the gift
   freezes).
 
-[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Tankonline/RETR0-Server/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Tankonline/RETR0-Server/releases/tag/v0.1.0

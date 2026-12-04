@@ -353,6 +353,10 @@ SUBSYNC_GSM_DOWNLOAD = (48, 809)        # QueueDownloadSync: payload u32 save_id
 SUBSYNC_GSM_UPLOAD_REQUEST = (10660, 5638)   # normal upload: ask for an upload URL
 SUBSYNC_GSM_UPLOAD_INLINE = (22, 2816)       # alternate upload carrying the save inline
 SUBSYNC_GSM_VALIDATE = (10555, 5757)    # QueueValidate: payload lp-string
+# Upload confirmation, sent after the HTTP PUT (0x1ceacd4): lp-string key (the one the 10660 reply gave),
+# u32 1 if the PUT's HTTP status was 200..204. Reply (0x1ceae84): bool32; 0 or an empty part makes the game
+# show "Cloud save backup failed".
+SUBSYNC_GSM_UPLOAD_DONE = (10661, 5639)
 
 
 def gsm_upload_request(flag: int, s1: str, s2: str) -> bytes:
@@ -374,6 +378,47 @@ def gsm_download_response(ok: bool, save_blob: bytes) -> bytes:
 def gsm_validate_response(ok: bool) -> bytes:
     """Validate reply (0x1ceab68): bool32."""
     return struct.pack("<I", int(bool(ok)))
+
+
+def parse_gsm_upload_request(payload: bytes) -> tuple[int, str, str]:
+    """Inverse of gsm_upload_request: (flag, description, second string). The description (upload record +0x28)
+    is the save summary the list reply hands back, e.g. "Ver=...,Prog=...,EventComp=...,RegComp=..." (keys read
+    by CC_Helpers::CloudSaveList 0xccc780); "CORRUPT" for the forced corrupt-save upload."""
+    r = _Reader(payload)
+    flag = r.u32()
+    return flag, r.lp().decode("utf-8", "replace"), r.lp().decode("utf-8", "replace")
+
+
+def parse_gsm_upload_done(payload: bytes) -> tuple[str, bool]:
+    """10661/5639 request: (key, the client's PUT succeeded)."""
+    r = _Reader(payload)
+    return r.lp().decode("utf-8", "replace"), r.u32() == 1
+
+
+def parse_gsm_download_request(payload: bytes) -> int:
+    """QueueDownloadSync request: u32 save_id (list entry +4), u32 0. Returns save_id."""
+    return _Reader(payload).u32()
+
+
+def gsm_list_response(groups: list[tuple[str, list[dict]]], old_version: bool = False) -> bytes:
+    """List reply (parser 0x1ce9fb8). bool32 old_version (CloudSaveList +0x31: the profile screen then shows
+    GAMETEXT_DOWNLOAD_ERROR_OLD_VERSION instead of offering the save), bool32 has_list (groups are read only
+    when 1), u32 group count; per group lp-string name, u32 n; per save: bool32 (+0), u32 save_id (+4, sent
+    back by the 48/809 download), u32 upload time in Unix seconds (+8; the screen shows "now - this"),
+    lp-string description (+0x10, the "Ver=..,Prog=.." summary), lp-string (+0x28), u32 x3 (+0x40..+0x48,
+    meaning UNKNOWN); then, for every save again in the same order, lp-string download URL (+0x50; empty =
+    use the 48/809 sync). CloudSaveList::CloudcellCallback (0xccc2cc) expects exactly one save in total."""
+    out = [struct.pack("<III", int(bool(old_version)), 1, len(groups))]
+    for name, saves in groups:
+        out.append(lp_string(name) + struct.pack("<I", len(saves)))
+        for s in saves:
+            out.append(struct.pack("<III", int(bool(s.get("flag", 1))), s["id"], s["at"])
+                       + lp_string(s.get("description", "")) + lp_string(s.get("note", ""))
+                       + struct.pack("<III", *s.get("extra", (0, 0, 0))))
+    for _, saves in groups:
+        for s in saves:
+            out.append(lp_string(s.get("url", "")))
+    return b"".join(out)
 
 
 # ---- whole sync response body and the last two sub-syncs (NETWORKING_ANALYSIS §8.16) ---------------------
@@ -506,8 +551,9 @@ def _read_lp(data: bytes, off: int) -> tuple[str, int]:
 
 
 def parse_rt_create_request(data: bytes) -> dict:
-    """10670 (0xfb3650): header, u32 0, lp name, lp tag, lp s3, lp s4 (motto and description; their order is
-    not verified), bool32 is_private, u32 g710_4, u32 utc_offset_hours (signed)."""
+    """10670 (0xfb3650): header, u32 0, lp name, lp tag, lp s3 = description, lp s4 = motto (order verified on
+    the emulator, run 54: typed motto "MottoAAA" arrived as s4), bool32 is_private, u32 g710_4,
+    u32 utc_offset_hours (signed)."""
     me, local, off = race_teams_parse_header(data)
     (zero,) = struct.unpack_from("<I", data, off)
     off += 4

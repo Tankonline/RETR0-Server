@@ -29,6 +29,18 @@ $Client = "rr3_14.0.1_retr0_client.apk"
 $ClientSigned = "rr3_14.0.1_retr0_client_signed.apk"
 $Original = "rr3_14.0.1_original.apk"
 
+# With a phone and the emulator both connected, adb refuses to guess ("more than one device/emulator").
+# Unless ANDROID_SERIAL is already set, use the running emulator.
+if (-not $env:ANDROID_SERIAL) {
+    $devices = @(adb devices | Select-Object -Skip 1 | Where-Object { $_ -match "^(\S+)\s+device$" } | ForEach-Object { $Matches[1] })
+    if ($devices.Count -gt 1) {
+        $emu = $devices | Where-Object { $_ -like "emulator-*" } | Select-Object -First 1
+        if (-not $emu) { throw "Several devices are connected and none is an emulator; set ANDROID_SERIAL to choose one." }
+        $env:ANDROID_SERIAL = $emu
+        Write-Host "Several devices connected; using the emulator $emu."
+    }
+}
+
 function Get-Sha([string]$path) { return (Get-FileHash $path -Algorithm SHA256).Hash.ToLower() }
 
 function Get-Known {
@@ -78,6 +90,23 @@ function Set-DeviceApk([string]$localName) {
     Write-Host "installed in place: $localName"
 }
 
+# Leaderboards show the name the server has stored for the player. The game keeps its RETR0 username in
+# doc/retr0_username.txt; copy it to the server for the emulator's player (the newest one seen from 127.0.0.1,
+# the adb-reverse address). A name set later with Change Username reaches the server on its own.
+function Sync-Username {
+    try {
+        $name = ((adb shell "cat /sdcard/Android/data/$Pkg/files/doc/retr0_username.txt 2>/dev/null") -join "").Trim()
+        if (-not $name) { return }
+        $admin = "http://127.0.0.1:8781/retr0/admin"
+        $list = Invoke-RestMethod "$admin/players" -TimeoutSec 5    # PowerShell 5.1 returns the JSON array as one item
+        $me = $null
+        foreach ($p in $list) { if ($p.address -eq "127.0.0.1" -and (-not $me -or $p.last_seen -gt $me.last_seen)) { $me = $p } }
+        if (-not $me -or $me.username -ceq $name) { return }
+        Invoke-RestMethod -Method Post "$admin/username?to=$($me.key)&name=$([uri]::EscapeDataString($name))" -TimeoutSec 5 | Out-Null
+        Write-Host "Leaderboard name set to $name."
+    } catch { Write-Host "Could not copy the username to the server: $($_.Exception.Message)" }
+}
+
 switch ($Command) {
     "status" {
         $base = Get-BaseApk
@@ -103,8 +132,9 @@ switch ($Command) {
         }
         adb reverse "tcp:$Port" "tcp:$Port" | Out-Null
         adb shell am force-stop $Pkg
-        adb shell monkey -p $Pkg -c android.intent.category.LAUNCHER 1 | Out-Null
+        adb shell "monkey -p $Pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"   # monkey echoes its args on stderr
         Write-Host "Game started; it talks to this server on port $Port until you close it."
+        Sync-Username
     }
     "ui-text" {
         $py = Join-Path $PSScriptRoot "python\Scripts\python.exe"

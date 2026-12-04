@@ -99,3 +99,31 @@ def test_put_is_retried_once_after_a_reset_but_post_is_not(tmp_path):
                 break
         else:
             raise AssertionError((method, runs))
+
+
+def test_proxy_passes_the_device_address_and_drops_a_forged_one(tmp_path):
+    """The sync service can only tell LAN players apart by address if the proxy (not the device) sets it."""
+    import json, socket, threading, urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = {}
+
+    class Echo(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            seen["client"] = self.headers.get_all("X-RETR0-Client")
+            self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+        def log_message(self, *a): pass
+    target = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+    httpd = _recorder(tmp_path, target.server_address[1])
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/CC_Sync.php", data=b"x",
+                                     method="POST", headers={"X-RETR0-Client": "6.6.6.6"})
+        for _ in range(3):
+            try:
+                urllib.request.urlopen(req, timeout=10).read(); break
+            except OSError:
+                continue
+        assert seen["client"] == ["127.0.0.1"]
+    finally:
+        httpd.shutdown(); target.shutdown()

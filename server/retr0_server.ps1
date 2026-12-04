@@ -42,6 +42,20 @@ function Get-Services {
     $svc = [ordered]@{}
     $svc['dns'] = @{ Script = 'services\dns_logger.py'; Proto = 'UDP'; Port = 53;
         Args = @('--bind', '127.0.0.1', '--port', '53', '--log', (Join-Path $State 'dns_queries.jsonl')) }
+    if ($WithSync) {
+        # Online multiplayer (run 47): the game's master-server names -> this PC as the emulator sees it (10.0.2.2
+        # = the host's 127.0.0.1), where the 'mp' service listens on UDP 60000. Every other name stays NXDOMAIN.
+        foreach ($h in @('0037-mp6.cloudcell.com', '0037-mp3.cloudcell.com', 'be01prr3mp01.cloudcell.com')) {
+            $svc['dns'].Args += @('--map', "$h=10.0.2.2")
+        }
+    }
+    # Defined even without -WithSync (which only decides what 'start' launches): 'stop' always stops every service,
+    # and with 'mp' missing here Get-OurProcess passed a null script to Split-Path, which aborted 'stop' before it
+    # stopped anything (2026-12-02, panel Stop runs without -WithSync).
+    $svc['mp'] = @{ Script = 'services\mp_udp_logger.py'; Proto = 'UDP'; Port = 60000;
+        Args = @('--bind', '127.0.0.1', '--port', '60000', '--log', (Join-Path $State 'mp_udp.jsonl')) }
+    # LAN devices (e.g. the K1) reach it on this PC's LAN address; needs a firewall Allow for UDP 60000.
+    if ($Lan) { $svc['mp'].Args += @('--lan') }
     $svc['cdn'] = @{ Script = 'services\recorder_server.py'; Proto = 'TCP'; Port = $CdnPort;
         Args = @('--port', "$CdnPort", '--rules', $Rules, '--out', (Join-Path $State 'recorder')) }
     if ($Lan) { $svc['cdn'].Args += @('--lan', '--discovery-port', '8799') }
@@ -90,6 +104,7 @@ function Get-OurProcess([string]$Name) {
     $procId = [int](Get-Content $pidFile -Raw).Trim()
     $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
     $svc = (Get-Services)[$Name]
+    if ($null -eq $svc) { return $null }
     if ($null -ne $p -and $p.CommandLine -like "*$(Split-Path $svc.Script -Leaf)*") { return $p }
     return $null
 }
@@ -186,11 +201,12 @@ function Show-Status {
 New-Item -ItemType Directory -Force -Path $State | Out-Null
 if (-not (Test-Path $Py)) { throw "Python not found: $Py  (create it with:  py -3 -m venv `"$Root\python`")" }
 $names = @('dns', 'cdn')
-if ($WithSync) { $names = @('dns', 'sync', 'cdn') }
+if ($WithSync) { $names = @('dns', 'sync', 'cdn', 'mp') }
+$all = @('mp', 'cdn', 'sync', 'dns')
 
 switch ($Action) {
     'start'   { foreach ($n in $names) { Start-Service1 $n }; Write-Host ''; Show-Status }
-    'stop'    { foreach ($n in @('cdn', 'sync', 'dns')) { Stop-Service1 $n } }
+    'stop'    { foreach ($n in $all) { Stop-Service1 $n } }
     'status'  { Show-Status }
-    'restart' { foreach ($n in @('cdn', 'sync', 'dns')) { Stop-Service1 $n }; foreach ($n in $names) { Start-Service1 $n }; Write-Host ''; Show-Status }
+    'restart' { foreach ($n in $all) { Stop-Service1 $n }; foreach ($n in $names) { Start-Service1 $n }; Write-Host ''; Show-Status }
 }
