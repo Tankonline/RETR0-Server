@@ -59,13 +59,16 @@ cstr:                               // libc++ std::string* r0 -> const char* (sh
 2:  adr     r0, empty_str
     bx      lr
 
+    .equ    PACK_COUNT, 5           // entries in pack_ids (checked after the table)
+
     .globl pack_entry32
     .thumb_func
 pack_entry32:                       // PackManager pack purchase (0xbf84f4): r1 = pack offer, product id at +4
     ldr     ip, [r1, #4]
     push    {r0, r2, r3}            // r0-r3 are the original function's arguments: keep them for pack_other
     adr     r2, pack_ids
-    movs    r3, #(pack_ids_end - pack_ids) / 4
+    movs.w  r3, #PACK_COUNT         // a number, not a label difference (newer clang rejects that); .w keeps the
+                                    // original 4-byte encoding so the built library is unchanged
 1:  cbz     r3, 2f
     ldr     r0, [r2], #4
     cmp     r0, ip
@@ -104,6 +107,9 @@ pack_other:                         // run 49 probe: log the pack offer, then ru
 pack_ids:                           // currency packs from the store catalogue (type:pack, consumable)
     .word   10061, 10062, 10063, 10988, 10989
 pack_ids_end:
+    .if (pack_ids_end - pack_ids) != PACK_COUNT * 4
+    .error "PACK_COUNT does not match pack_ids"
+    .endif
 
     .thumb_func
 grant:                              // r1 = product id, r2 = std::string* reward metadata override or 0
